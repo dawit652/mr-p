@@ -9,6 +9,8 @@ const SETTINGS = [
     'PORT', 'HOST', 'PROXY_TOKEN', 'TARGET_ORIGIN', 'TARGET_HOME_PATH', 'TARGET_API_BASE', 'WARMUP_URL', 'API_ORIGIN',
     'TARGET_THEN_PATHS', 'TARGET_THEN_WAIT_SEC', 'PAGE_VIEWPORT',
     'FEED_SPORTS', 'FEED_MARKETS', 'FEED_DAYS', 'FEED_REFRESH_SEC', 'FEED_TIMEOUT_SEC', 'FEED_STALE_MIN', 'FEED_SOCKET_URL',
+    'RESULTS_SPORTS', 'RESULTS_PATH', 'RESULTS_KEEP_HOURS', 'RESULTS_REFRESH_SEC', 'RESULTS_CALLS_PER_MIN', 'RESULTS_STALE_MIN',
+    'RESULTS_SERVE_FETCH', 'RESULTS_FILE', 'NET_WATCH', 'NET_PROBE_SEC', 'NET_CHECK_SEC',
     'CHROME_EXTRA_ARGS', 'TIMEOUT_MS', 'MAX_PAGES', 'MAX_QUEUE',
     'REQUEST_JITTER_MS', 'REQUEST_MIN_INTERVAL_MS', 'BREAKER_THRESHOLD', 'BREAKER_OPEN_MS', 'BLOCK_BACKOFF_STEPS_MS',
     'BLOCK_PAUSE_MS', 'BLOCK_RESET_AFTER_OK', 'PAUSE_STALE_MAX_MIN', 'BLOCK_WARN_PCT', 'BLOCK_WARN_WINDOW_MIN',
@@ -30,12 +32,17 @@ export function killTree(pid) {
     } catch { /* already gone */ }
 }
 
-/** ipc: true lets stop() shut it down gracefully (what start.js does). */
+/**
+ * ipc: true lets stop() shut it down gracefully (what start.js does). The results collector and the network watch are off
+ * unless a scenario turns them on: the mock site's other scenarios count every upstream call and test the circuit breaker.
+ */
 export function startProcess({ root, script = 'proxy.js', port, env = {}, logFile, ipc = false }) {
     const fd = fs.openSync(logFile, 'a');
     const child = spawn(process.execPath, [path.join(root, script)], {
         cwd: root,
-        env: cleanEnv({ PROXY_ENV_FILE: path.join(path.dirname(logFile), 'no-such.env'), PORT: String(port), ...env }),
+        env: cleanEnv({
+            PROXY_ENV_FILE: path.join(path.dirname(logFile), 'no-such.env'), PORT: String(port), RESULTS_SPORTS: 'off', NET_WATCH: 'off', ...env,
+        }),
         stdio: ipc ? ['ignore', fd, fd, 'ipc'] : ['ignore', fd, fd],
     });
     const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)));

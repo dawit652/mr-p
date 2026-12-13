@@ -64,6 +64,20 @@ function feedMatch(i, nowSec, far = false) {
     };
 }
 
+// Finished matches, as pissbett1's /api/sportsbook/finished-events lists them (results.js collects them): FINISHED_MATCHES
+// football matches, a kickoff every 2 minutes back from 10 minutes before the mock started; every tenth unconfirmed.
+export const FINISHED_MATCHES = 150;
+export const FINISHED_PATH = '/api/sportsbook/finished-events';
+function finishedMatch(i, startSec) {
+    const league = MENU_LEAGUES[i % FEED_LEAGUES];
+    return {
+        id: 9_000_000 + i, unix: startSec - 600 - i * 120, sport: { id: FOOTBALL, name: 'Football' },
+        league: { id: league.id, name: league.name }, country: { id: league.country.id, name: MENU_COUNTRIES[league.country.id - 1].name },
+        team1: { id: 60_000 + 2 * i, name: `Result Home ${i}` }, team2: { id: 60_001 + 2 * i, name: `Result Away ${i}` },
+        data: { score: { FT: [i % 4, (i * 3) % 5], HT: [0, 0], M1: [], M2: [] }, finalize: i % 10 === 0 ? 0 : 1, ongoing: false },
+    };
+}
+
 function wsFrame(opcode, payload) {
     const n = payload.length;
     const head = n < 126 ? Buffer.from([0x80 | opcode, n])
@@ -118,7 +132,10 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         feedRequests: 0,       // subscribeToSports requests received
         lastFeedRequest: null, // the latest one, as sent
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
+        finished: [],          // the finished matches finished-events lists (change them to test corrections)
     };
+    const startSec = Math.floor(Date.now() / 1000);
+    state.finished = Array.from({ length: FINISHED_MATCHES }, (_, i) => finishedMatch(i, startSec));
     const servers = [];
     const upgraded = new Set(); // open WebSocket connections, closed with the servers
 
@@ -203,6 +220,17 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
                 return send(200, { fixtures, pagination }, 150);
             }
             case '/api/sports/live': return send(200, { enabled: true, matches: [fixture(0, 'LIVE')], at: Date.now() });
+            case FINISHED_PATH: { // like pissbett1's: kickoffs from..to (Unix s), newest first, at most 100 a page, the range's count
+                const q = url.searchParams;
+                const sportId = Number(q.get('sportId'));
+                if (!sportId) return send(400, { error: 'sportId is required' });
+                const [from, to] = [Number(q.get('from') ?? -Infinity), Number(q.get('to') ?? Infinity)];
+                const limit = Math.min(Number(q.get('limit')) || 50, 100);
+                const offset = Number(q.get('offset')) || 0;
+                const all = state.finished.filter((e) => e.sport.id === sportId && e.unix >= from && e.unix <= to)
+                    .sort((a, b) => b.unix - a.unix || b.id - a.id);
+                return send(200, { events: all.slice(offset, offset + limit), count: all.length });
+            }
             case '/api/hold': return undefined; // never answered: a connection the page keeps open
             case '/api/plain/': return send(200, { plain: true, n: state.hits[key] });
             default: return send(404, { error: 'Not found' });
@@ -299,7 +327,20 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setFeedMode: (mode) => { state.feedMode = mode; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },
+        // This server's network gone: every port stops answering (connections refused), until online().
+        offline: () => {
+            for (const socket of upgraded) socket.destroy();
+            return Promise.all(servers.map(([, server]) => new Promise((resolve) => {
+                server.closeAllConnections?.();
+                server.close(() => resolve());
+            })));
+        },
+        online: () => Promise.all(servers.map(([port, server]) => new Promise((resolve, reject) => {
+            server.once('error', reject);
+            server.listen(port, '127.0.0.1', resolve);
+        }))),
         hits: (key) => state.hits[key] || 0,
+        hitsOf: (pathname) => Object.entries(state.hits).filter(([key]) => key.split('?')[0] === pathname).reduce((n, [, v]) => n + v, 0),
         times: (key) => state.hitTimes[key] || [],
         withClearance: (key) => state.withClearance[key] || 0,
         close: () => {

@@ -15,6 +15,8 @@ import { CookieStore, clearanceInfo, isExpired, pickCookie } from './persist.js'
 import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 import { SocketLog } from './websocket.js';
 import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
+import { ResultsBook, finishedQuery } from './results.js';
+import { NetworkWatch, NETWORK_ERROR, probeTargets } from './netwatch.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -83,6 +85,11 @@ class UpstreamPausedError extends HttpError {
 
 const timeoutError = () => new HttpError(504, `timed out after ${REQUEST_TIMEOUT_MS / 1000}s`);
 
+/** Upstream work waits while this server's network is down (netwatch.js); cached data and the results book still answer. */
+const networkDownError = () => Object.assign(new HttpError(503,
+    `this server's network is down (${network.reason ?? 'the target is unreachable'}) - waiting for it to come back`,
+    { network: 'down' }, retryAfter(config.NET_PROBE_MS)), { networkDown: true });
+
 /** Rejects with `message` if `promise` hasn't settled within `ms`. */
 function withTimeout(promise, ms, message) {
     let timer;
@@ -116,6 +123,23 @@ const cookieStore = new CookieStore({
 });
 const cookiesOnDisk = cookieStore.load();
 const feed = new FeedState({ refreshMs: config.FEED_REFRESH_MS, timeoutMs: config.FEED_TIMEOUT_MS, staleMs: config.FEED_STALE_MS });
+const results = new ResultsBook({
+    sports: config.RESULTS_SPORTS, keepMs: config.RESULTS_KEEP_MS, hotMs: config.RESULTS_REFRESH_MS, staleMs: config.RESULTS_STALE_MS,
+    path: config.RESULTS_PATH, file: config.RESULTS_FILE, logger,
+});
+const resultsOnDisk = config.RESULTS_ENABLED ? results.load() : null;
+// The target's hosts, probed (a TCP connection, no request) when the network may be down - netwatch.js.
+const network = new NetworkWatch({
+    hosts: config.NET_WATCH ? probeTargets([TARGET_ORIGIN, TARGET_API_BASE, config.FEED_SOCKET_URL]) : [],
+    probeEveryMs: config.NET_PROBE_MS,
+    quietMs: config.NET_CHECK_MS,
+    activity: () => {
+        const route = primaryRoute();
+        return hasLiveSession(route) ? route.session.socketLog.lastActivityAt : 0;
+    },
+    onUp: (downMs) => onNetworkUp(downMs),
+    logger,
+});
 
 // ---------------------------------------------------------------------------
 // State
@@ -140,6 +164,9 @@ let server = null;
 let watchdogTimer = null;
 let cookieTimer = null;
 let feedTimer = null;
+let resultsTimer = null;
+let resultsSaveTimer = null;
+let networkTimer = null;
 let orphanSweep = Promise.resolve(); // browsers launch only after leftover Chrome processes are gone
 
 // ---------------------------------------------------------------------------
@@ -200,6 +227,7 @@ function routeFor(entry) {
             wantNewBrowser: false,
             refreshes: 0,
             refreshFailures: 0,      // in a row
+            browserFailures: 0,      // of them, those not caused by the network (only these replace Chrome)
             nextRefreshAt: 0,        // backoff after failed warmups
             lastRefresh: null,
             cookies,                 // latest known cookies of this route
@@ -715,6 +743,7 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
     if (!manual) {
         const gate = backoff.check();
         if (!gate.open) return Promise.reject(new UpstreamPausedError(gate)); // no traffic to the site while it refuses us
+        if (network.down) return Promise.reject(networkDownError()); // a page load can't work; the current page keeps its data
         const waitMs = route.nextRefreshAt - Date.now();
         if (waitMs > 0) {
             return Promise.reject(Object.assign(new HttpError(503,
@@ -725,8 +754,9 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
     const seenGeneration = pool.generation;
     route.refreshing = (async () => {
         await orphanSweep;
-        // A proxy route failing again and again points at the proxy, not the browser: only "direct" escalates.
-        const replace = newBrowser || route.wantNewBrowser || !pool.browser?.connected || (!route.proxy && route.refreshFailures >= 2);
+        // A proxy route failing again and again points at the proxy, not the browser: only "direct" escalates - and
+        // only over failures that were not the network's (a new Chrome can't bring a connection back).
+        const replace = newBrowser || route.wantNewBrowser || !pool.browser?.connected || (!route.proxy && route.browserFailures >= 2);
         route.wantNewBrowser = false;
         log(`[session] ${route.label}: refreshing (${reason})${replace ? ' in a new browser' : ''}`);
         try {
@@ -736,6 +766,7 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
             route.session = session;
             route.refreshes++;
             route.refreshFailures = 0;
+            route.browserFailures = 0;
             route.nextRefreshAt = 0;
             route.lastRefresh = { at: Date.now(), reason, ok: true };
             reportProxy(route, true);
@@ -749,6 +780,8 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
                 logWarn(`[session] ${route.label}: refresh refused: ${err.message}`);
             } else {
                 route.refreshFailures++;
+                if (NETWORK_ERROR.test(err.message)) network.suspect(`session warmup: ${err.message}`);
+                else route.browserFailures++;
                 const backoffMs = Math.min(2_000 * 2 ** (route.refreshFailures - 1), 120_000);
                 route.nextRefreshAt = Date.now() + backoffMs;
                 logError(`[session] ${route.label}: refresh failed: ${err.message} `
@@ -849,8 +882,9 @@ async function checkRoute(route) {
 }
 
 async function watchdogTick() {
-    // Nothing planned while the site refuses calls (the current page keeps serving); checks resume when the gate opens.
-    if (!backoff.check().open) return;
+    // Nothing planned while the site refuses calls or the network is down (the current page keeps serving); checks
+    // resume when the gate opens, or at once when the network comes back (onNetworkUp).
+    if (!backoff.check().open || network.down) return;
     if (pool.browser?.connected) {
         try {
             await withTimeout(pool.browser.version(), PROBE_TIMEOUT_MS, 'browser not responding');
@@ -948,6 +982,7 @@ async function refreshFeed(session, why) {
     } catch (err) {
         abort.abort(err);
         if (session.retired || pool.shuttingDown) return null; // going away: not the feed's failure
+        network.suspect(`feed: ${err.message}`); // an answer that never came may be the network: a probe decides
         const waitMs = feed.fail(err.message);
         logWarn(`[feed] #${session.id} ${why}: no snapshot (${err.message}) - next try in ${Math.round(waitMs / 1000)}s`);
         return null;
@@ -978,7 +1013,7 @@ async function firstFeedSnapshot(session) {
 function feedTick() {
     const route = primaryRoute();
     const session = hasLiveSession(route) ? route.session : null;
-    if (!session || !backoff.check().open) {
+    if (!session || !backoff.check().open || network.down) {
         feed.hold(); // nothing may run now - not the feed's failure (/health shows why)
         return;
     }
@@ -1002,6 +1037,124 @@ function startFeed() {
         if (!pool.shuttingDown) feedTimer = setTimeout(tick, FEED_TICK_MS);
     };
     feedTimer = setTimeout(tick, FEED_TICK_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Finished matches (results.js): every result of RESULTS_SPORTS in the last RESULTS_KEEP_HOURS, read slice by slice
+// through the same upstream path as /api/fetch (pacing, the 403/429 gate, the circuit breaker), kept in RESULTS_FILE
+// ---------------------------------------------------------------------------
+
+const RESULTS_TICK_MS = 2_000;
+const RESULTS_SAVE_MS = 30_000;
+let resultsRunning = false;
+const resultsCalls = []; // start times of the collector's upstream calls in the last minute (RESULTS_CALLS_PER_MIN)
+
+/** One upstream page of finished-events, parsed. */
+async function finishedPage(endpoint) {
+    resultsCalls.push(Date.now());
+    const url = resolveApiUrl(endpoint);
+    const entry = await fetchApi(url, Date.now() + REQUEST_TIMEOUT_MS, url.pathname);
+    return JSON.parse(entry.body.toString('utf8'));
+}
+
+/**
+ * Every RESULTS_TICK_MS: the slice that is due, if any - one at a time, and never while the 403/429 gate is closed, the
+ * circuit is open, the network is down or no session page is up (that is not the collector's failure: it catches up).
+ */
+async function resultsTick() {
+    if (resultsRunning) return;
+    const route = primaryRoute();
+    // An open circuit holds it only until its period ends: then this call is the probe that closes it (were it to wait
+    // for the state to change, it could wait for ever - readers' calls are answered from the book and probe nothing).
+    if (!hasLiveSession(route) || !backoff.check().open || network.down || (breaker.state === 'open' && Date.now() < breaker.openUntil)) {
+        results.hold();
+        return;
+    }
+    results.activate();
+    // Catching up (after a restart or an outage) spreads over minutes rather than sending the site a burst of calls.
+    while (resultsCalls.length && resultsCalls[0] < Date.now() - 60_000) resultsCalls.shift();
+    if (resultsCalls.length >= config.RESULTS_CALLS_PER_MIN) return;
+    const slice = results.next();
+    if (!slice) return;
+    resultsRunning = true;
+    const seqBefore = results.seq;
+    const t0 = Date.now();
+    try {
+        const out = await results.readSlice(slice, finishedPage);
+        const changed = results.seq - seqBefore;
+        const what = `[results] ${new Date(slice.start).toISOString().slice(0, 13)}h +${results.sliceMs / 3_600_000}h`;
+        if (out.error) {
+            logWarn(`${what}: not read (${out.error}) - next try in ${Math.round(out.retryInMs / 1000)}s`);
+        } else if (!out.ok) {
+            logWarn(`${what}: ${out.seen} of ${out.count} matches in ${out.pages} page(s) - reading it again in ${results.retryMs / 1000}s`);
+        } else if (changed) {
+            log(`${what}: ${out.seen} finished (${out.unconfirmed} unconfirmed), ${changed} new or changed, ${out.pages} page(s) in ${Date.now() - t0}ms`);
+        }
+    } finally {
+        resultsRunning = false;
+    }
+}
+
+function saveResults(reason) {
+    try {
+        if (results.save()) logEvery(10 * 60_000, 'results-save', log, `[results] saved ${results.results.size} to ${relative(config.RESULTS_FILE)} (${reason})`);
+    } catch (err) {
+        logEvery(60_000, 'results-save-error', logError, `[results] could not save ${relative(config.RESULTS_FILE)}: ${err.message}`);
+    }
+}
+
+function startResults() {
+    if (!config.RESULTS_ENABLED) return;
+    const tick = async () => {
+        try {
+            await resultsTick();
+        } catch (err) {
+            logEvery(60_000, 'results-tick', logError, '[results] tick failed:', err.message);
+        }
+        if (!pool.shuttingDown) resultsTimer = setTimeout(tick, RESULTS_TICK_MS);
+    };
+    resultsTimer = setTimeout(tick, RESULTS_TICK_MS);
+    resultsSaveTimer = setInterval(() => saveResults('periodic save'), RESULTS_SAVE_MS);
+    resultsSaveTimer.unref();
+}
+
+/** A reader's own finished-events call that went upstream: its matches go into the book too (nothing seen is lost). */
+function learnFinished(url, entry) {
+    const q = config.RESULTS_ENABLED ? finishedQuery(url, config.RESULTS_PATH) : null;
+    if (!q || !config.RESULTS_SPORTS.includes(q.sportId)) return;
+    try {
+        const body = JSON.parse(entry.body.toString('utf8'));
+        for (const e of Array.isArray(body?.events) ? body.events : []) results.upsert(e, q.sportId);
+    } catch { /* not the site's list: nothing to learn */ }
+}
+
+// ---------------------------------------------------------------------------
+// Network outages (netwatch.js): while down nothing is tried upstream; when it is back, everything that waited goes now
+// ---------------------------------------------------------------------------
+
+/** The network is back: close the circuit, drop every backoff that grew while it was down, and catch up now. */
+function onNetworkUp(downMs) {
+    if (breaker.state !== 'closed') log('[upstream] circuit closed - the network is back');
+    Object.assign(breaker, { state: 'closed', failures: 0, opens: 0, probeStartedAt: 0 });
+    for (const route of routes.values()) Object.assign(route, { nextRefreshAt: 0, refreshFailures: 0, browserFailures: 0 });
+    feed.nextAt = 0;
+    results.retryNow();
+    if (pool.shuttingDown) return;
+    // A page whose sockets went quiet through the outage may hold old data or a dead socket: a new one (blue/green -
+    // the old page serves until it is ready) brings everything again. After a short blip the watchdog decides.
+    const route = primaryRoute();
+    const quietMs = hasLiveSession(route) ? Date.now() - route.session.socketLog.lastActivityAt : Infinity;
+    if (downMs >= 60_000 || quietMs >= Math.min(config.WS_STALE_MS || 120_000, 120_000)) {
+        refreshRoute(route, `network back after ${Math.round(downMs / 1000)}s`).catch(() => {});
+    } else {
+        watchdogTick().catch(() => {});
+    }
+}
+
+function startNetworkWatch() {
+    if (!network.hosts.length) return;
+    networkTimer = setInterval(() => network.tick(), 5_000);
+    networkTimer.unref();
 }
 
 // ---------------------------------------------------------------------------
@@ -1295,6 +1448,7 @@ function answerDetails(r) {
 async function fetchApi(url, deadline, endpointKey) {
     const gate = backoff.check();
     if (gate.paused) throw new UpstreamPausedError(gate); // don't even take a page slot during a pause
+    if (network.down) throw networkDownError();           // nor while there is no network to call over
     const admit = breakerAdmit();
     if (!admit.ok) {
         throw new HttpError(503, `upstream circuit open after repeated failures (last: ${breaker.lastError?.message}); `
@@ -1312,12 +1466,14 @@ async function fetchApi(url, deadline, endpointKey) {
             if (r.reached) {
                 verdict = 'fail';
                 failure = 'upstream timed out';
+                network.suspect(`${url.pathname} timed out`);
             }
             throw timeoutError();
         }
         if (r.error) {
             verdict = 'fail';
             failure = r.error;
+            if (NETWORK_ERROR.test(r.error)) network.suspect(`${url.pathname}: ${r.error}`);
             throw new HttpError(502, `fetch from ${new URL(TARGET_ORIGIN).host} via ${r.via} failed (${r.error}) - network, proxy, CORS or blocking; `
                 + 'see GET /api/observed for how the site itself calls the API');
         }
@@ -1340,6 +1496,7 @@ async function fetchApi(url, deadline, endpointKey) {
             });
         }
         verdict = 'ok';
+        network.ok();
         preferredCredentials = r.credentials;
         credentialsConfirmed = true;
         if (r.status < 200 || r.status >= 300) {
@@ -1528,9 +1685,19 @@ function sendEntry(res, entry, state) {
     res.type('application/json').send(entry.body); // answers 304 itself when If-None-Match matches the ETag
 }
 
+/** A finished-events answer from the results book, in the site's shape: X-Cache STORE (or STALE), Age since the range was read. */
+function sendBookAnswer(res, answer, state) {
+    res.set('X-Cache', state);
+    if (answer.readAt) {
+        res.set({ 'X-Results-Read-At': answer.readAt, Age: String(Math.max(0, Math.floor((Date.now() - Date.parse(answer.readAt)) / 1000))) });
+    }
+    res.json(answer.body);
+}
+
 /**
  * `degraded` only for trouble that lasts: the 10-minute pause after refusals in a row, the circuit opening again,
- * proxies all benched, a WebSocket feed gone quiet, no sports-feed snapshot for FEED_STALE_MIN. A single refusal (the
+ * proxies all benched, a WebSocket feed gone quiet, no sports-feed snapshot for FEED_STALE_MIN, the newest results not
+ * read for RESULTS_STALE_MIN, this server's network down. A single refusal (the
  * gate closed for a minute or three) or a first circuit opening is over by the caller's next read and answered from
  * cache meanwhile - reported as degraded, it raised outage alerts for minutes in which nothing was missing (mr-z1,
  * 10-11 Dec 2026).
@@ -1539,7 +1706,7 @@ function overallStatus() {
     const primary = primaryRoute();
     if (!hasLiveSession(primary)) return [...routes.values()].some((r) => r.refreshing) ? 'warming' : 'down';
     const degraded = backoff.check().paused || (breaker.state === 'open' && breaker.opens > 1) || proxyPool.snapshot().fallbackToDirect
-        || socketsStale(primary, primary.session) || feed.stale();
+        || socketsStale(primary, primary.session) || feed.stale() || (config.RESULTS_ENABLED && results.stale()) || network.down;
     return degraded ? 'degraded' : 'ready';
 }
 
@@ -1619,6 +1786,8 @@ app.get('/health', (req, res) => {
             websocket: s ? { ...s.socketLog.summary(), lastActivityAt: iso(s.socketLog.lastActivityAt), stale: socketsStale(primary, s, now) } : null,
         },
         feed: { ...feed.snapshot({ enabled: config.FEED_ENABLED, settings: feedSettings }), pageSpeaksIt: s ? feedReady(s) : null },
+        results: results.snapshot({ enabled: config.RESULTS_ENABLED }),
+        network: network.snapshot(),
         upstream: {
             circuit: breaker.state,
             failuresInARow: breaker.failures,
@@ -1669,6 +1838,7 @@ app.post('/health/proxies/:id/unbench', requireAdmin, (req, res) => {
         const route = routeFor(entry);
         route.nextRefreshAt = 0;
         route.refreshFailures = 0;
+        route.browserFailures = 0;
     }
     log(`[proxies] ${id} unbenched by operator`);
     res.json({ unbenched: count, ...proxyPool.snapshot() });
@@ -1726,6 +1896,8 @@ app.get('/metrics', (req, res) => {
         circuitBreaker: { state: breaker.state, trips: breaker.trips, failuresInARow: breaker.failures },
         backoff: backoff.snapshot(),
         feed: feed.snapshot({ enabled: config.FEED_ENABLED, settings: feedSettings }),
+        results: results.snapshot({ enabled: config.RESULTS_ENABLED }),
+        network: network.snapshot(),
         pacing: pacer.stats(),
         cache: {
             entries: cache.entries.size, sizeMb: Number((cache.bytes / 1048576).toFixed(2)),
@@ -1751,6 +1923,16 @@ app.get('/api/fetch', async (req, res) => {
     const fresh = req.query.fresh === '1' || /no-cache/i.test(req.get('cache-control') || '');
     telemetry.request(endpointKey);
 
+    // Finished matches the results book covers are answered from it, as the site would answer (RESULTS_SERVE_FETCH).
+    const fromBook = config.RESULTS_ENABLED && config.RESULTS_SERVE_FETCH && !fresh && finishedQuery(url, config.RESULTS_PATH) !== null;
+    if (fromBook) {
+        const answer = results.answer(url);
+        if (answer) {
+            telemetry.cache(endpointKey, 'HIT');
+            return sendBookAnswer(res, answer, 'STORE');
+        }
+    }
+
     const cached = rule && !fresh ? cacheLookup(key) : null;
     if (cached?.fresh) {
         cache.hits++;
@@ -1769,6 +1951,7 @@ app.get('/api/fetch', async (req, res) => {
             shared = fetchApi(url, deadline, endpointKey)
                 .then((entry) => {
                     if (rule) cacheSet(key, entry, rule);
+                    learnFinished(url, entry);
                     return entry;
                 })
                 .finally(() => cache.inflight.delete(key));
@@ -1781,11 +1964,19 @@ app.get('/api/fetch', async (req, res) => {
         sendEntry(res, entry, state);
     } catch (err) {
         const e = toHttpError(err);
-        // Upstream unavailable: answer from cache if this endpoint's rule allows it (never for &fresh=1).
-        // During a 403/429 backoff anything cached up to PAUSE_STALE_MAX_MIN old is served.
+        // Upstream unavailable: the results book's copy of a range it covers, even behind its schedule (X-Cache: STALE) -
+        // it is the most complete there is.
+        const fromBookStale = fromBook && (e.gateClosed || e.networkDown || isUpstreamTrouble(e)) ? results.answer(url, { stale: true }) : null;
+        if (fromBookStale) {
+            telemetry.cache(endpointKey, 'STALE');
+            res.set('X-Stale-Reason', e.message.slice(0, 200).replace(/[^\x20-\x7e]/g, ' '));
+            return sendBookAnswer(res, fromBookStale, fromBookStale.fresh ? 'STORE' : 'STALE');
+        }
+        // Else answer from cache if this endpoint's rule allows it (never for &fresh=1). During a 403/429 backoff or a
+        // network outage anything cached up to PAUSE_STALE_MAX_MIN old is served.
         let stale = null;
         if (rule && !fresh) {
-            if (e.gateClosed || e.extra?.blocked) stale = cacheLookup(key, { extended: true });
+            if (e.gateClosed || e.extra?.blocked || e.networkDown) stale = cacheLookup(key, { extended: true });
             else if (isUpstreamTrouble(e)) stale = cacheLookup(key);
         }
         if (!stale) return sendError(res, e);
@@ -1844,6 +2035,35 @@ app.get('/api/ws/messages', async (req, res) => {
     const page = socketLog.read({ since: reset ? 0 : since, limit, socket: typeof req.query.socket === 'string' ? req.query.socket : '' });
     res.type('application/json').send(`{"route":${JSON.stringify(route.label)},"sessionId":${session.id},"reset":${reset},`
         + `"oldest":${page.oldest},"next":${page.next},"gap":${page.gap},"more":${page.more},"messages":${page.json}}`);
+});
+
+// GET /api/results?since=<next>[&sport=<id>]   -> finished matches that came or changed after `since` (results.js), oldest
+//   change first: { next, reset, more, events }. Pass `next` back as `since`; a match comes again when its score, its
+//   confirmation or its names change, or when the site withdraws it (mrp.withdrawn).
+// GET /api/results?from=<unix>&to=<unix>[&sport=<id>]   -> every kept match with a kickoff in that range, newest first,
+//   and whether the book covers it: { events, count, coverage }.
+// Reads the book - no upstream call, also while the site or the network is down.
+app.get('/api/results', (req, res) => {
+    if (!config.RESULTS_ENABLED) return res.status(404).json({ error: 'results are off (RESULTS_SPORTS=off)' });
+    const since = intParam(req.query.since, { min: 0, max: Number.MAX_SAFE_INTEGER, fallback: 0 });
+    const limit = intParam(req.query.limit, { min: 1, max: 5000, fallback: 1000 });
+    const sportId = intParam(req.query.sport, { min: 1, max: Number.MAX_SAFE_INTEGER, fallback: null });
+    const from = intParam(req.query.from, { min: 0, max: 99_999_999_999, fallback: null });
+    const to = intParam(req.query.to, { min: 0, max: 99_999_999_999, fallback: null });
+    if ([since, limit, sportId, from, to].some(Number.isNaN) || (from === null) !== (to === null)) {
+        return res.status(400).json({ error: 'since: next of the previous answer; sport: a sport id (football: 50); limit: 1-5000; '
+            + 'from and to: kickoff range in Unix seconds, both or neither' });
+    }
+    if (sportId !== null && !config.RESULTS_SPORTS.includes(sportId)) {
+        return res.status(400).json({ error: `sport ${sportId} is not collected - RESULTS_SPORTS is ${config.RESULTS_SPORTS.join(', ')}` });
+    }
+    const state = { state: results.snapshot({ enabled: true }).state, network: network.state };
+    if (from !== null) {
+        const sport = sportId ?? config.RESULTS_SPORTS[0];
+        const events = results.inRange({ sportId: sport, from, to, withdrawn: true }).map((r) => results.shown(r));
+        return res.json({ ...state, sportId: sport, count: events.length, coverage: results.coverage({ sportId: sport, from, to }), events });
+    }
+    res.json({ ...state, ...results.read({ since, limit, sportId }) });
 });
 
 // Legacy: GET /fetch?url=https://pissbett1.com/en/home  ->  { status, url, bodySnippet }. Only URLs on TARGET_ORIGIN.
@@ -1908,6 +2128,7 @@ server = app.listen(PORT, HOST, async (err) => {
     log(`[target] sessions load ${TARGET_HOME_URL}; /api/fetch calls ${TARGET_API_BASE} + ?endpoint=`);
     log('  GET /api/fetch?endpoint=/api/...   (&fresh=1 skips the cache)');
     log("  GET /api/ws/messages?since=0   (what the session page's WebSockets receive)");
+    if (config.RESULTS_ENABLED) log('  GET /api/results?since=0   (finished matches, collected and kept by mr-p)');
     log('  GET /health   /health/proxies   /session/status   /metrics   /api/observed');
     log(`  GET /fetch?url=${TARGET_HOME_URL}   (legacy, only URLs on ${TARGET_ORIGIN})`);
     for (const warning of config.warnings) logWarn(`[config] ${warning}`);
@@ -1931,6 +2152,17 @@ server = app.listen(PORT, HOST, async (err) => {
     } else {
         log('[feed] off (FEED_SPORTS=off): only what the session page asks for itself is recorded');
     }
+    if (config.RESULTS_ENABLED) {
+        const hours = config.RESULTS_KEEP_MS / 3_600_000;
+        log(`[results] every finished match of sport${config.RESULTS_SPORTS.length > 1 ? 's' : ''} ${config.RESULTS_SPORTS.join(', ')} with a kickoff `
+            + `in the last ${hours}h from ${TARGET_API_BASE}${config.RESULTS_PATH}, the newest every ${config.RESULTS_REFRESH_MS / 1000}s, kept in `
+            + `${relative(config.RESULTS_FILE)}${resultsOnDisk ? ` (${resultsOnDisk.results} read back)` : ''}`
+            + (config.RESULTS_SERVE_FETCH ? '; /api/fetch answers its ranges from them' : ''));
+    } else {
+        log('[results] off (RESULTS_SPORTS=off)');
+    }
+    if (network.hosts.length) log(`[network] probing ${network.hosts.map((h) => `${h.host}:${h.port}`).join(', ')} when the connection may be down`);
+    else log('[network] outage detection off (NET_WATCH=off)');
     orphanSweep = killOrphanedChrome(); // must finish before our own Chrome starts, or it would match it
     await orphanSweep;
     const first = primaryRoute();
@@ -1938,6 +2170,8 @@ server = app.listen(PORT, HOST, async (err) => {
     if (PROXY_MODE !== 'direct' && config.PROXY_WARM_ON_START) warmProxies(first);
     startWatchdog();
     startFeed();
+    startResults();
+    startNetworkWatch();
     cookieTimer = setInterval(() => saveCookies('periodic save').catch(() => {}), config.COOKIE_SAVE_INTERVAL_MS);
     cookieTimer.unref();
 });
@@ -1948,7 +2182,12 @@ async function shutdown(reason, code = 0) {
     log(`[${reason}] shutting down`);
     clearTimeout(watchdogTimer);
     clearTimeout(feedTimer);
+    clearTimeout(resultsTimer);
+    clearInterval(resultsSaveTimer);
+    clearInterval(networkTimer);
     clearInterval(cookieTimer);
+    network.stop();
+    if (config.RESULTS_ENABLED) saveResults('shutdown');
     server?.close();
     if (pool.everWarm) {
         await withTimeout(saveCookies('shutdown'), 5_000, 'timed out').catch((e) => logError('[cookies] save on shutdown failed:', e.message));
