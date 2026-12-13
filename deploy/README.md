@@ -299,14 +299,75 @@ results) and `/api/sportsbook/leagues?sportId=50&limit=100&offset=0`. Football r
 curl -s "127.0.0.1:8080/api/fetch?endpoint=%2Fapi%2Fsportsbook%2Ffinished-events%3FsportId%3D50%26from%3D1796763600%26to%3D1796849999%26limit%3D50%26offset%3D0"
 ```
 
-A cache rule spares the site repeated calls - a finished match's result doesn't change, and today's
-list only grows as matches end:
+mr-p collects these itself (below): an `/api/fetch` of this endpoint for a range it covers is answered
+from what it kept, without an upstream call. For other ranges a cache rule still spares the site
+repeated calls:
 
 ```ini
 CACHE_SPORTS_PREFIX=/api/sportsbook/finished-events
 CACHE_SPORTS_TTL_MS=60000
 CACHE_SPORTS_STALE_MS=3600000
 ```
+
+### Finished matches: GET /api/results (RESULTS_*)
+
+Readers used to page `finished-events` through `/api/fetch` themselves: one upstream call per 100
+matches, newest kickoff first, so a busy Saturday (786 finished between 09:00 and 20:00 UTC on 12 Dec
+2026) outgrew a reader's page cap and its oldest matches never got a result - and one failed page (a
+network blip, a refusal) lost the whole pass. Now mr-p reads them, keeps them and serves them:
+
+- **Every match, checked.** The last `RESULTS_KEEP_HOURS` (72) of kickoffs are cut into 2-hour slices.
+  A slice is read whole - every page, until the site's `count` - and counts as complete only when as
+  many different matches came as the site counts and the count did not change while it was paged (a
+  match that ends, or is withdrawn, mid-read moves entries between pages): otherwise it is read again
+  30 s later. Each page's matches are kept as they come.
+- **Read again on a schedule by age:** kickoffs in the last 4 hours (where matches end) every
+  `RESULTS_REFRESH_SEC` (120 s); up to 12 hours every 10 minutes (late confirmations and corrections);
+  up to a day every 30 minutes (10 while a slice has unconfirmed scores); older every 3 hours (30
+  minutes with unconfirmed scores). At most `RESULTS_CALLS_PER_MIN` (12) upstream calls a minute, the
+  newest slices first: after a restart or an outage the missed slices are caught up within minutes,
+  without a burst. Nothing is asked while the 403/429 gate is closed, the circuit is open or the
+  network is down - those count as held, not as failures.
+- **Kept on disk** in `RESULTS_FILE` (`.proxy-state/results.json`, written every 30 s when something
+  changed and on shutdown, through a temporary file): a restart loses nothing, and the results answer
+  at once, before the first upstream call.
+- **Accurate:** each match is the site's own event as it sent it, with what mr-p saw of it under
+  `mrp`: `confirmed` (`finalize` 1 and not ongoing), `firstSeenAt`, `lastSeenAt`, `scoreSince` (when
+  the score last changed: how long it has stood), `confirmedAt`, `corrections` (a score replaced by
+  another, not a confirmation of the same one), `history` (its last 10 scores) and `withdrawn` (two
+  complete reads of its slice in a row no longer list it - one alone may be a match moved to another
+  kickoff). A change to any field a reader decides on - the scores, goal minutes, `finalize`,
+  `ongoing`, kickoff, team or league names - gives the match a new `seq`.
+
+```bash
+curl -s "127.0.0.1:8080/api/results"                                # every kept match, oldest change first
+curl -s "127.0.0.1:8080/api/results?since=1234"                      # what came or changed after #1234
+curl -s "127.0.0.1:8080/api/results?from=1797120000&to=1797206399"   # kickoffs in a range, newest first
+```
+
+- Cursor answers: `{ next, reset, more, events }` - pass `next` back as `since`; `more: true`: ask again
+  at once; `reset: true`: the results file was lost, every kept match follows. `limit=` 1-5000 (1000).
+- Range answers: `{ count, events, coverage: { covered, fresh, readAt } }` - `covered: false` means a
+  slice there has not been read completely yet (absent is then not "not finished").
+- Both carry `state` (`ok`, `catching up`, `stale`, `waiting`) and `network` (`up` / `down`).
+- **`/api/fetch?endpoint=/api/sportsbook/finished-events?sportId=50&from=&to=&limit=&offset=`**
+  (`RESULTS_SERVE_FETCH`, on): when every slice of the range was read completely and none is more
+  than twice its interval behind, the answer comes from the book in the site's shape - `{ events,
+  count }`, newest kickoff first, at most 100 a page, `countryId` / `leagueId` filters - with
+  `X-Cache: STORE`, `Age` and `X-Results-Read-At`. Otherwise the call goes upstream as before (and its
+  matches go into the book too); when upstream fails, the book answers anyway (`X-Cache: STALE`).
+  `&fresh=1` always goes upstream. A parameter the book does not know goes upstream.
+- `GET /health` shows them under `results`: `state`, counts (`results`, `confirmed`, `unconfirmed`,
+  `corrected`, `withdrawn`), `slices` (`total`, `complete`, `neverRead`, `incomplete`, `failing`,
+  `overdue`), `newestReadSecAgo`, `nextInSec`, `upstreamCalls`, `lastError`; `degraded` once the newest
+  slices have had no complete read for `RESULTS_STALE_MIN` (10) while nothing held the collector back.
+  The log has a line per slice that brought something new or changed
+  (`[results] 2026-12-13T16h +2h: 154 finished (11 unconfirmed), 3 new or changed, 2 page(s) in 812ms`)
+  and a WARN for each one that failed or came incomplete.
+
+What it costs the site: about one call a minute on a busy day (the newest slices every 2 minutes,
+older ones rarely), where readers paging every 2 minutes made up to 20 - and their calls are now
+answered from the book. `RESULTS_SPORTS=off` turns it off (`/api/results` answers 404).
 
 ### Previous target: narobet.bet's endpoints
 
@@ -344,8 +405,9 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 |---|---|
 | `GET /api/fetch?endpoint=/path` | The target's JSON API: `TARGET_API_BASE` + `/path` (cached by rule, `&fresh=1` skips the cache) |
 | `GET /api/ws/messages?since=<next>&session=<sessionId>` | What the session page's WebSockets received ("Data over a WebSocket" above) |
+| `GET /api/results?since=<next>` | Every finished match mr-p collected, with what it saw of each ("Finished matches" above) |
 | `GET /api/observed` | The XHR/fetch calls the site made while loading, with the `?endpoint=` value of each |
-| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, or no sports-feed snapshot for `FEED_STALE_MIN` - see `feed`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
+| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, no sports-feed snapshot for `FEED_STALE_MIN` - see `feed` -, the newest results not read for `RESULTS_STALE_MIN` - see `results` -, or this server's network down - see `network`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
 | `GET /metrics` | Per-endpoint counters, upstream latency, 403/429 rate, pacing, backoff, circuit breaker |
 | `GET /session/status` | Cloudflare clearance present / expiry, last verified, session age, backoff state |
 | `GET /health/proxies` | Every proxy: status, failures, bench time left, its session |
@@ -458,6 +520,35 @@ What to do about common patterns:
 | `pacing.waiting` stays high | More uncached calls than the pace allows | Longer cache times, fewer distinct endpoints, or a smaller `REQUEST_MIN_INTERVAL_MS` if the site tolerates it |
 | `latencyMs.p95` climbing | The site or a proxy is slow | Compare endpoints and proxies |
 
+## Network outages
+
+When this server loses its connection, everything upstream fails at once - and before 13 Dec 2026 each
+part then backed off on its own: session rebuilds 2 s doubling to 2 minutes (replacing Chrome from the
+second failure on, every 2 minutes for nothing), API calls until the circuit opened (30 s doubling to
+5 minutes), the feed up to every 2 minutes. When the network came back nothing tried again before those
+waits ran out: minutes of outage after an outage of seconds.
+
+Now `netwatch.js` decides. An error that looks like the network (Chrome's `net::ERR_INTERNET_DISCONNECTED`,
+`ERR_NAME_NOT_RESOLVED`, `Failed to fetch`, Node's `ENOTFOUND`, a timeout, ...) or `NET_CHECK_SEC` (30)
+without a socket message or an upstream answer makes it **probe**: a TCP connection to the target's hosts
+(`TARGET_ORIGIN`, `TARGET_API_BASE`; port 443) - no request, the site sees nothing. Two failed probes a
+second apart: **down** (`WARN [network] DOWN: ...`). While down:
+
+- nothing is tried upstream: `/api/fetch` answers at once from cache (anything up to `PAUSE_STALE_MAX_MIN`
+  old, `X-Cache: STALE`) or from the results book, else `503` with `Retry-After`; no session rebuild, no
+  Chrome relaunch, no feed or results call - and none of it counts as a failure;
+- `/api/results` and `/api/ws/messages` keep answering with what was kept;
+- `GET /health` says `degraded` with `network: { state: "down", reason, sinceSec, lastProbe }`;
+- a probe every `NET_PROBE_SEC` (5).
+
+The first probe that connects is the network back (`[network] back after 42s - catching up now`): the
+circuit closes, every backoff that grew meanwhile is dropped, the feed asks for a snapshot, results read
+their missed slices (newest first), and a session page whose sockets went quiet is rebuilt at once
+(blue/green: the old page serves until the new one is ready). `network.lastOutage` in `/health` keeps the
+last one (`from`, `to`, `sec`, `reason`), `network.outages` counts them. A target that refuses
+connections while the rest of the internet works looks the same - which is what matters: nothing can be
+fetched from it. `NET_WATCH=off` turns this off.
+
 ## How 403 / 429 are handled
 
 Every upstream 403 or 429 closes the gate for **all** upstream calls: 1 minute after the first,
@@ -487,7 +578,7 @@ down. pissbett1 had refused nothing by then; these defaults keep a spell from tu
 npm run test:unit       # the modules on their own (node --test), a few seconds
 node test.js --mock     # everything against a fake pissbett1.com on 127.0.0.1:9911, no live network calls
                         # (~5 min; also ports 18300-18327 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
-node test.js --mock --only feed   # one mock scenario: feed, websocket, backoff, pool, persistence, discovery...
+node test.js --mock --only feed   # one mock scenario: feed, results, websocket, backoff, pool, persistence, discovery...
 node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
 node test.js            # against the running proxy and the live site (about 30 extra upstream calls)
 node test.js --quick    # live, without the pacing checks

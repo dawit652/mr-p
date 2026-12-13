@@ -146,6 +146,17 @@ export function loadConfig(env = process.env) {
         }
     }
 
+    // Finished matches (results.js): collected from the site's finished-events, kept in RESULTS_FILE. Football is 50.
+    const resultsSports = raw('RESULTS_SPORTS') ?? '50';
+    const RESULTS_SPORTS = /^(off|none|0)$/i.test(resultsSports) ? [] : [...new Set(resultsSports.split(',').map((s) => s.trim()))].map(Number);
+    if (RESULTS_SPORTS.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+        throw new ConfigError(`RESULTS_SPORTS=${resultsSports} is invalid: expected sport ids separated by commas (pissbett1's football is 50), or off`);
+    }
+    const RESULTS_PATH = raw('RESULTS_PATH') ?? '/api/sportsbook/finished-events';
+    if (!/^\/[^\s?#]*$/.test(RESULTS_PATH)) {
+        throw new ConfigError(`RESULTS_PATH=${RESULTS_PATH} is invalid: expected an endpoint path under TARGET_API_BASE, e.g. /api/sportsbook/finished-events`);
+    }
+
     return Object.freeze({
         // Server
         PORT: number('PORT', 8080, { min: 1, max: 65535, integer: true }),
@@ -216,6 +227,24 @@ export function loadConfig(env = process.env) {
         // No snapshot for this long (at least two refresh periods) while the site speaks the protocol: degraded (0 = never)
         FEED_STALE_MS: number('FEED_STALE_MIN', 10, { min: 0 }) * 60_000,
         FEED_SOCKET_URL: FEED_SOCKET_URL?.href ?? null, // null: the address of the session page's own socket
+        // Finished matches (results.js): every result of RESULTS_SPORTS with a kickoff in the last RESULTS_KEEP_HOURS
+        RESULTS_ENABLED: RESULTS_SPORTS.length > 0,
+        RESULTS_SPORTS,
+        RESULTS_PATH,
+        RESULTS_KEEP_MS: number('RESULTS_KEEP_HOURS', 72, { min: 6, max: 336 }) * 3_600_000,
+        // How often the newest slices (kickoff in the last 4 hours, where matches end) are read; older ones less often
+        RESULTS_REFRESH_MS: number('RESULTS_REFRESH_SEC', 120, { min: 30, max: 3600 }) * 1000,
+        // Upstream calls the collector makes in any minute at most (catching up after an outage spreads over minutes)
+        RESULTS_CALLS_PER_MIN: number('RESULTS_CALLS_PER_MIN', 12, { min: 1, max: 120, integer: true }),
+        // No complete read of the newest slices for this long while the collector could run: degraded (0 = never)
+        RESULTS_STALE_MS: number('RESULTS_STALE_MIN', 10, { min: 0 }) * 60_000,
+        // /api/fetch?endpoint=RESULTS_PATH?... answered from the book when it covers the range (no upstream call)
+        RESULTS_SERVE_FETCH: flag('RESULTS_SERVE_FETCH', true),
+        RESULTS_FILE: raw('RESULTS_FILE') ? file('RESULTS_FILE') : path.join(STATE_DIR, 'results.json'),
+        // Network outages (netwatch.js): while down, probe every NET_PROBE_SEC; when quiet for NET_CHECK_SEC, probe once
+        NET_WATCH: flag('NET_WATCH', true),
+        NET_PROBE_MS: number('NET_PROBE_SEC', 5, { min: 1, max: 300 }) * 1000,
+        NET_CHECK_MS: number('NET_CHECK_SEC', 30, { min: 0, max: 3600 }) * 1000,
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),

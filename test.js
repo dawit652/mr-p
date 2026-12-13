@@ -19,7 +19,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FEED_LEAGUES, FEED_MATCHES, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream } from './test/support/mock-upstream.js';
+import {
+    FEED_LEAGUES, FEED_MATCHES, FINISHED_MATCHES, FINISHED_PATH, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream,
+} from './test/support/mock-upstream.js';
 import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -600,6 +602,99 @@ async function mockSportsFeed({ upstream, launch, direct, ports }) {
     proxy.kill();
 }
 
+/** Polls `read` every 500 ms until `done(value)` or `maxMs`; returns the last value read. */
+async function until(read, done, maxMs) {
+    const deadline = Date.now() + maxMs;
+    let value;
+    while (Date.now() < deadline) {
+        try {
+            value = await read();
+            if (done(value)) return value;
+        } catch { /* not answering yet */ }
+        await sleep(500);
+    }
+    return value;
+}
+
+async function mockResults({ upstream, launch, direct, ports, tmp }) {
+    console.log('\n===== mock: finished matches - every one kept, served without upstream calls, caught up after a network outage =====');
+    upstream.setChallenge(false);
+    const env = {
+        ...direct, STATE_DIR: path.join(tmp, 'results'), REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', FEED_SPORTS: 'off',
+        RESULTS_SPORTS: '50', RESULTS_KEEP_HOURS: '6', RESULTS_REFRESH_SEC: '30', RESULTS_CALLS_PER_MIN: '120',
+        NET_WATCH: 'on', NET_CHECK_SEC: '3', NET_PROBE_SEC: '1', WS_STALE_SEC: '10', WATCHDOG_INTERVAL_MS: '1000',
+    };
+    let proxy = launch('results-1', ports.instances[7], env, { ipc: true });
+    let c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up')) return proxy.kill();
+
+    section('every finished match of the window, read slice by slice and checked against the site\'s count');
+    let health = await until(() => c.json('/health'), (h) => h.results?.slices?.total > 0 && h.results.slices.complete === h.results.slices.total, 60_000);
+    check(health?.results?.slices?.complete === health?.results?.slices?.total && health.results.state === 'ok',
+        `/health results: ${health?.results?.slices?.complete} of ${health?.results?.slices?.total} slices complete, state ${health?.results?.state}`);
+    let page = await c.json('/api/results');
+    const events = page?.events ?? [];
+    check(events.length === FINISHED_MATCHES && events.every((e) => Number.isInteger(e.mrp?.seq) && e.data?.score?.FT) && page.reset === false,
+        `/api/results: ${events.length} finished matches (the mock lists ${FINISHED_MATCHES}), each with its score and mrp.seq`);
+    check(events.filter((e) => !e.mrp.confirmed).length === FINISHED_MATCHES / 10, 'unconfirmed scores are kept and marked (mrp.confirmed: false)');
+
+    section('/api/fetch for finished matches is answered from the book: no upstream call, the site\'s own shape');
+    const toSec = Math.floor(Date.now() / 1000);
+    const fromSec = toSec - 3 * 3600;
+    const endpoint = `${FINISHED_PATH}?sportId=50&from=${fromSec}&to=${toSec}&limit=100&offset=0`;
+    const expected = upstream.state.finished.filter((e) => e.unix >= fromSec && e.unix <= toSec).length;
+    const hitsBefore = upstream.hitsOf(FINISHED_PATH);
+    const fetched = await c.api(endpoint);
+    check(fetched.status === 200 && fetched.cache === 'STORE' && fetched.body?.count === expected && fetched.body.events?.length === Math.min(100, expected)
+        && fetched.body.events[0].mrp === undefined && upstream.hitsOf(FINISHED_PATH) === hitsBefore,
+    `X-Cache ${fetched.cache}: count ${fetched.body?.count} (the site counts ${expected}), ${fetched.body?.events?.length} on the page, no upstream call`);
+
+    section('a corrected score comes again with a new seq');
+    const corrected = upstream.state.finished[3];
+    corrected.data.score.FT = [7, 7];
+    const changed = await until(() => c.json(`/api/results?since=${page.next}`), (p) => p?.events?.some((e) => e.id === corrected.id), 75_000);
+    const again = changed?.events?.find((e) => e.id === corrected.id);
+    check(JSON.stringify(again?.data?.score?.FT) === '[7,7]' && again.mrp.corrections === 1 && again.mrp.history.length === 2,
+        `match ${corrected.id} came again: ${JSON.stringify(again?.data?.score?.FT)}, corrections ${again?.mrp?.corrections} (within one refresh, 30s here)`);
+
+    section('a restart loses nothing: the book is read back before any call');
+    const code = await Promise.race([proxy.stop(), sleep(20_000).then(() => 'timeout')]);
+    check(code === 0, `graceful shutdown (exit ${code})`);
+    proxy = launch('results-2', ports.instances[7], env, { ipc: true });
+    c = client(proxy.url);
+    page = await until(() => c.json('/api/results'), (p) => Array.isArray(p?.events), 30_000);
+    check(page?.events?.length === FINISHED_MATCHES && page.events.some((e) => e.id === corrected.id && e.mrp.corrections === 1),
+        `/api/results right after the restart: ${page?.events?.length} matches, the correction kept`);
+    check(/\[results\].*\(150 read back\)/.test(proxy.log()), 'the log says how many were read back');
+    if (!check(Boolean(await waitForReady(c)), 'restarted proxy warmed up')) return proxy.kill();
+
+    section("the network goes down: noticed, nothing relaunched, data still served - and caught up when it is back");
+    const before = await c.json('/health');
+    await upstream.offline();
+    health = await until(() => c.json('/health'), (h) => h.network?.state === 'down', 30_000);
+    check(health?.network?.state === 'down' && health.status === 'degraded',
+        `/health: network ${health?.network?.state} (${health?.network?.reason}), status ${health?.status}`);
+    page = await c.json('/api/results');
+    check(page?.events?.length === FINISHED_MATCHES && page.network === 'down', `/api/results still answers: ${page?.events?.length} matches`);
+    const during = await c.api(endpoint);
+    check(during.status === 200 && ['STORE', 'STALE'].includes(during.cache) && during.body?.count === expected,
+        `/api/fetch of a covered range still answers from the book (X-Cache ${during.cache}, ${during.status})`);
+    await sleep(6000);
+    health = await c.json('/health');
+    check(health.browser?.relaunches === before.browser?.relaunches && health.browser?.connected,
+        `no Chrome relaunched over the outage (relaunches ${before.browser?.relaunches} -> ${health.browser?.relaunches})`);
+    const outageEnd = Date.now();
+    await upstream.online();
+    health = await until(() => c.json('/health'), (h) => h.network?.state === 'up' && h.session?.warm
+        && Date.parse(h.results?.lastReadAt ?? 0) > outageEnd, 60_000);
+    check(health?.network?.state === 'up' && health.network.outages === 1 && health.network.lastOutage?.sec >= 1,
+        `network back: outage of ${health?.network?.lastOutage?.sec}s recorded`);
+    check(Date.parse(health?.results?.lastReadAt ?? 0) > outageEnd && health.session?.warm,
+        `caught up at once: results read at ${health?.results?.lastReadAt}, session ${health?.session?.id} warm`);
+    check(/\[network\] DOWN/.test(proxy.log()) && /\[network\] back after/.test(proxy.log()), 'the log says when it went down and came back');
+    proxy.kill();
+}
+
 async function mockCrossOriginApi({ upstream, launch, direct, ports }) {
     console.log('\n===== mock: API on another origin, TARGET_API_BASE with a path =====');
     const apiBase = `http://127.0.0.1:${ports.api}/api`;
@@ -894,7 +989,7 @@ async function runMock() {
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
     const ports = {
         site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
-        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27],
+        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27, base + 28],
     };
     console.log(`Mock run: fake pissbett1.com on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
         + `proxy instances :${ports.instances.join(', :')}`);
@@ -916,7 +1011,8 @@ async function runMock() {
     const direct = { TARGET_ORIGIN: siteOrigin, TARGET_HOME_PATH: MOCK_HOME_PATH, CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX };
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
     const scenarios = (DISCOVER ? [mockDiscovery]
-        : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
+        : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockResults, mockCrossOriginApi, mockBackoff, mockProxyPool, mockPersistence,
+            mockDiscovery])
         .filter((scenario) => scenario.name.toLowerCase().includes(ONLY));
     if (!scenarios.length) check(false, `no mock scenario matches --only ${ONLY}`);
     try {
