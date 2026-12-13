@@ -98,6 +98,34 @@ test('the old UPSTREAM_RPS setting produces a warning, not an error', () => {
     assert.equal(loadConfig({ UPSTREAM_RPS: '5' }).warnings.length, 1);
 });
 
+test("the sports feed: on by default for pissbett1's football, every 2 min for 30 days; off turns it off", () => {
+    const c = loadConfig({});
+    assert.deepEqual([c.FEED_ENABLED, c.FEED_SPORTS, c.FEED_MARKETS], [true, [50], ['1x2', 'OU', 'BTS', 'AH', 'DC']]);
+    assert.deepEqual([c.FEED_DAYS, c.FEED_REFRESH_MS, c.FEED_TIMEOUT_MS, c.FEED_STALE_MS, c.FEED_SOCKET_URL], [30, 120_000, 30_000, 600_000, null]);
+    for (const off of ['off', 'OFF', 'none', '0']) {
+        const o = loadConfig({ FEED_SPORTS: off });
+        assert.deepEqual([o.FEED_ENABLED, o.FEED_SPORTS], [false, []], off);
+    }
+    const custom = loadConfig({ FEED_SPORTS: ' 50, 62,50 ', FEED_MARKETS: '1x2, OU', FEED_DAYS: '7', FEED_REFRESH_SEC: '300', FEED_STALE_MIN: '0',
+        FEED_SOCKET_URL: 'wss://sp.example.com/uws-player?compress=1' });
+    assert.deepEqual([custom.FEED_SPORTS, custom.FEED_MARKETS, custom.FEED_DAYS, custom.FEED_REFRESH_MS, custom.FEED_STALE_MS],
+        [[50, 62], ['1x2', 'OU'], 7, 300_000, 0]);
+    assert.equal(custom.FEED_SOCKET_URL, 'wss://sp.example.com/uws-player?compress=1');
+});
+
+test('invalid feed settings are rejected with the setting name in the message', () => {
+    const bad = [
+        { FEED_SPORTS: 'football' }, { FEED_SPORTS: '50,' }, { FEED_SPORTS: '-1' }, { FEED_SPORTS: '50.5' },
+        { FEED_MARKETS: '1x2,,OU' }, { FEED_MARKETS: '1x2;drop' }, { FEED_DAYS: '0' }, { FEED_DAYS: '91' },
+        { FEED_REFRESH_SEC: '4' }, { FEED_REFRESH_SEC: '3601' }, { FEED_TIMEOUT_SEC: '0' }, { FEED_STALE_MIN: '-1' },
+        { FEED_SOCKET_URL: 'https://sp.example.com/uws-player' }, { FEED_SOCKET_URL: 'not a url' },
+    ];
+    for (const env of bad) {
+        const name = Object.keys(env)[0];
+        assert.throws(() => loadConfig(env), (err) => err instanceof ConfigError && err.message.includes(name), JSON.stringify(env));
+    }
+});
+
 test('CHROME_EXTRA_ARGS splits before each --, keeping values with spaces', () => {
     const c = loadConfig({ CHROME_EXTRA_ARGS: '--host-resolver-rules=MAP a.test 127.0.0.1,MAP b.test 127.0.0.1 --lang=en' });
     assert.deepEqual(c.CHROME_EXTRA_ARGS, ['--host-resolver-rules=MAP a.test 127.0.0.1,MAP b.test 127.0.0.1', '--lang=en']);

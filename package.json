@@ -10,7 +10,7 @@
     "test": "node test.js",
     "test:mock": "node test.js --mock",
     "test:discover": "node test.js --discover",
-    "test:unit": "node --test test/config.test.js test/pacer.test.js test/proxy-pool.test.js test/telemetry.test.js test/session.test.js test/persist.test.js test/target.test.js test/websocket.test.js"
+    "test:unit": "node --test test/config.test.js test/pacer.test.js test/proxy-pool.test.js test/telemetry.test.js test/session.test.js test/persist.test.js test/target.test.js test/websocket.test.js test/feed.test.js"
   },
   "engines": {
     "node": ">=18"

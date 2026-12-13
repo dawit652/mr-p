@@ -9,6 +9,7 @@
 //                               (MOCK_SITE_PORT) with its WebSocket match feed, a cross-origin API and forward proxies, plus its own proxy.js instances on
 //                               spare ports (from MOCK_PORT_BASE, 18300), and runs every check - including the ones that need
 //                               control over upstream: proxy benching, the 403 backoff sequence, cookies across restarts.
+//   node test.js --mock --only feed   only the mock scenarios whose name contains "feed" (e.g. backoff, pool, persistence)
 //   node test.js --discover     runs scripts/discover.js against the live target and prints the candidate endpoints;
 //                               never fails. Other options go to the script (--min-kb 5, --wait-ms 15000).
 //                               With --mock: checks scripts/discover.js against the fake site instead.
@@ -18,7 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream } from './test/support/mock-upstream.js';
+import { FEED_LEAGUES, FEED_MATCHES, PAGE_CALLS, SOCKET_EVENTS, SOCKET_PATH, startMockUpstream } from './test/support/mock-upstream.js';
 import { cleanEnv, startProcess } from './test/support/proxy-process.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -26,6 +27,7 @@ const ARGS = process.argv.slice(2);
 const MODE = ARGS.includes('--mock') ? 'mock' : (process.env.TARGET_MODE || 'live').toLowerCase();
 const DISCOVER = ARGS.includes('--discover');
 const QUICK = ARGS.includes('--quick');
+const ONLY = ARGS.includes('--only') ? String(ARGS[ARGS.indexOf('--only') + 1] ?? '').toLowerCase() : '';
 const CLIENT_TIMEOUT_MS = 60_000; // longer than the proxy's own 45s so we see its 504, not ours
 
 // The fake site (test/support/mock-upstream.js) loads its page at the default TARGET_HOME_PATH, and its API has a
@@ -350,6 +352,8 @@ async function mockBasicsAndPacing({ upstream, launch, direct, ports, homeUrl })
     if (!check(Boolean(health), 'proxy warmed up against the fake pissbett1.com')) return proxy.kill();
     check(health.target?.homeUrl === homeUrl && health.target?.apiBase === direct.TARGET_ORIGIN,
         `/health target: sessions load ${health.target?.homeUrl}, API base ${health.target?.apiBase}`);
+    check(health.feed?.state === 'ok' && health.feed.last?.matches === FEED_MATCHES,
+        `with the default settings the sports feed took its snapshot during warmup: ${health.feed?.state}, ${health.feed?.last?.matches} matches`);
     await checkEndpoints(c, MOCK_CASES);
     const seen = await observedEndpoints(c);
     check(PAGE_CALLS.every((e) => seen.includes(e)), `/api/observed lists the page's own API calls with their ?endpoint= (${seen.join(', ')})`);
@@ -381,8 +385,10 @@ async function mockSocketMessages({ upstream, launch, direct, ports, homeUrl }) 
     upstream.setPageMode('busy'); // like pissbett1's page: it keeps connections open...
     upstream.setChallenge(false); // ...and shows no challenge, so nothing else lets the page load finish early
     const staleSec = 3;
+    const feedRequestsBefore = upstream.state.feedRequests;
     const proxy = launch('websocket', ports.instances[5], {
-        ...direct, REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', WS_STALE_SEC: String(staleSec), WATCHDOG_INTERVAL_MS: '1000',
+        // The page's own socket alone: the sports feed (mockSportsFeed) would bring data of its own every refresh.
+        ...direct, REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', WS_STALE_SEC: String(staleSec), WATCHDOG_INTERVAL_MS: '1000', FEED_SPORTS: 'off',
     });
     const c = client(proxy.url);
     if (!check(Boolean(await waitForReady(c)) && upstream.hits('/api/hold?n=0') > 0,
@@ -442,6 +448,155 @@ async function mockSocketMessages({ upstream, launch, direct, ports, homeUrl }) 
     const resumed = await c.get(`/api/ws/messages?session=${oldId}&since=${next}`);
     check(resumed.body?.reset === true && resumed.body.messages?.some((m) => m.data?.events),
         "readers asking with the old session get reset: true and the new session's full data");
+    check(upstream.state.feedRequests === feedRequestsBefore && /\[feed\] off/.test(proxy.log()),
+        'FEED_SPORTS=off: the proxy asked the site nothing on its own, and says so at startup');
+    proxy.kill();
+}
+
+/** Folds messages the way Nahubet's reader does (adapters/pissbett.ts): the menu's names, and each list's latest snapshot by its action. */
+function foldLikeNahubet(messages) {
+    const lists = new Map();
+    const teams = new Map();
+    let leagues = new Map();
+    for (const { data } of messages) {
+        if (!data || typeof data !== 'object') continue;
+        if (data.menu !== undefined && data.action === undefined) leagues = new Map((data.leagues ?? []).map((l) => [l.id, l.name]));
+        if (!['subscribeToTopEvents', 'subscribeToSports', 'subscribeToUpcomingEvents'].includes(data.action)) continue;
+        for (const t of data.teams ?? []) teams.set(t.id, t.name);
+        const events = Array.isArray(data.events) ? data.events : [];
+        if (events.some((e) => Array.isArray(e.markets))) lists.set(data.action, events); // else: leaving a page, not a snapshot
+    }
+    return { lists, teams, leagues };
+}
+
+async function mockSportsFeed({ upstream, launch, direct, ports }) {
+    console.log('\n===== mock: the sports feed - every match in one snapshot, renewed on a socket of its own =====');
+    upstream.setChallenge(false);
+    const refreshSec = 5;
+    const proxy = launch('feed', ports.instances[6], {
+        ...direct, REQUEST_JITTER_MS: '0', REQUEST_MIN_INTERVAL_MS: '0', FEED_REFRESH_SEC: String(refreshSec), FEED_TIMEOUT_SEC: '3',
+        FEED_STALE_MIN: '0.1', BLOCK_BACKOFF_STEPS_MS: '1500,3000', BLOCK_PAUSE_MS: '4000',
+    });
+    const c = client(proxy.url);
+    if (!check(Boolean(await waitForReady(c)), 'proxy warmed up')) return proxy.kill();
+    note(`refresh every ${refreshSec}s for the test (default 120s); stale after 2 refreshes + the timeout (default: 10 min)`);
+
+    section('the first snapshot comes with the session');
+    const first = await c.get('/api/ws/messages?limit=10000');
+    const messages = first.body?.messages ?? [];
+    const answers = messages.filter((m) => m.data?.action === 'subscribeToSports');
+    const snapshot = answers.at(-1)?.data;
+    check(first.status === 200 && snapshot?.events?.length === FEED_MATCHES,
+        `the session's first read already holds the snapshot: ${snapshot?.events?.length} matches (the mock lists ${FEED_MATCHES} in 30 days, 5 more beyond)`);
+    const asked = upstream.state.lastFeedRequest;
+    const span = (asked?.payload?.to ?? 0) - (asked?.payload?.from ?? 0);
+    check(asked?.action === 'subscribeToSports' && JSON.stringify(asked.payload.sports) === JSON.stringify([{ id: 50, type: 1, codes: ['1x2', 'OU', 'BTS', 'AH', 'DC'] }])
+        && span === 30 * 86_400 && Math.abs(asked.payload.from - Date.now() / 1000) < 120 && asked.requestId === snapshot?.requestId,
+    `asked as the site's today page does, from now to 30 days ahead: ${JSON.stringify(asked?.payload?.sports)}, ${span / 86_400} days`);
+    const folded = foldLikeNahubet(messages);
+    const list = folded.lists.get('subscribeToSports') ?? [];
+    check(list.length === FEED_MATCHES && list.every((e) => folded.leagues.has(e.league.id) && folded.teams.has(e.team1.id) && folded.teams.has(e.team2.id)),
+        `folded as Nahubet's reader does: ${list.length} matches, every league and team named (${new Set(list.map((e) => e.league.id)).size} leagues)`);
+    let feedSocket = '';
+    for (const until = Date.now() + 5_000; Date.now() < until && !/opened.*opened.*closed/.test(feedSocket);) {
+        feedSocket = ((await c.get('/api/ws/messages?limit=10000')).body?.messages ?? []).filter((m) => m.event).map((m) => m.event).join(',');
+        if (!/opened.*opened.*closed/.test(feedSocket)) await sleep(250);
+    }
+    check(/opened.*opened.*closed/.test(feedSocket) && !JSON.stringify(first.body).includes('mock-secret'),
+        `the feed's socket opened next to the page's and closed once answered (${feedSocket}); its token is not passed on`);
+    let health = await c.json('/health');
+    check(health.status === 'ready' && health.feed?.state === 'ok' && health.feed.last?.matches === FEED_MATCHES && health.feed.last?.leagues === FEED_LEAGUES
+        && health.feed.pageSpeaksIt === true, `/health feed: ${health.feed?.state}, ${health.feed?.last?.matches} matches in ${health.feed?.last?.leagues} leagues, status ${health.status}`);
+
+    section('renewed on a new socket every refresh');
+    const connectionsBefore = upstream.state.socketConnections;
+    const requestsBefore = upstream.state.feedRequests;
+    await sleep((refreshSec + 2) * 1000);
+    const later = await c.get(`/api/ws/messages?since=${first.body.next}&session=${first.body.sessionId}&limit=10000`);
+    const renewed = (later.body?.messages ?? []).filter((m) => m.data?.action === 'subscribeToSports').at(-1)?.data;
+    check(!later.body?.reset && renewed?.events?.length === FEED_MATCHES && renewed.serverSentAt > snapshot.serverSentAt,
+        `a newer snapshot came: ${renewed?.events?.length} matches, sent ${renewed ? renewed.serverSentAt - snapshot.serverSentAt : '-'}ms after the first`);
+    check(upstream.state.feedRequests > requestsBefore && upstream.state.socketConnections - connectionsBefore === upstream.state.feedRequests - requestsBefore,
+        `each request on a socket of its own (${upstream.state.feedRequests - requestsBefore} requests, ${upstream.state.socketConnections - connectionsBefore} new sockets)`);
+
+    section('the site stops answering: retried, then degraded; answering again: ready');
+    upstream.setFeedMode('silent');
+    let failing = null;
+    for (const until = Date.now() + 15_000; Date.now() < until && !failing;) {
+        const h = await c.json('/health');
+        if (h.feed?.state === 'retrying' && /no answer within 3s/.test(h.feed.lastError?.message ?? '')) failing = h;
+        else await sleep(500);
+    }
+    check(Boolean(failing) && failing.status === 'ready' && /\[feed\] #\d+ refresh: no snapshot \(no answer within 3s\)/.test(proxy.log()),
+        `a missed answer is retried, and status stays ready for now (${failing?.status}, last error "${failing?.feed?.lastError?.message}")`);
+    let stale = null;
+    for (const until = Date.now() + 30_000; Date.now() < until && !stale;) {
+        const h = await c.json('/health');
+        if (h.status === 'degraded' && h.feed?.state === 'stale') stale = h;
+        else await sleep(500);
+    }
+    check(Boolean(stale), `no snapshot for ${stale?.feed?.staleAfterSec ?? '?'}s -> status ${stale?.status}, feed ${stale?.feed?.state}`);
+    upstream.setFeedMode('ok');
+    let back = null;
+    for (const until = Date.now() + 20_000; Date.now() < until && !back;) {
+        const h = await c.json('/health');
+        if (h.status === 'ready' && h.feed?.state === 'ok') back = h;
+        else await sleep(500);
+    }
+    check(Boolean(back), `answering again -> status ${back?.status}, feed ${back?.feed?.state} (${back?.feed?.last?.matches} matches)`);
+
+    section('an answer without matches is not a snapshot');
+    upstream.setFeedMode('empty');
+    let empty = null;
+    for (const until = Date.now() + 15_000; Date.now() < until && !empty;) {
+        const h = await c.json('/health');
+        if (/no matches/.test(h.feed?.lastError?.message ?? '') && h.feed.failuresInARow > 0) empty = h;
+        else await sleep(500);
+    }
+    check(Boolean(empty), `an empty answer counts as a failed refresh (${empty?.feed?.lastError?.message})`);
+    upstream.setFeedMode('ok');
+
+    section("the site refuses the socket's handshake (403): every upstream call backs off");
+    for (const until = Date.now() + 15_000; Date.now() < until && (await c.json('/health')).feed?.state !== 'ok';) await sleep(500);
+    upstream.setRefuseSockets(true);
+    let refused = null;
+    for (const until = Date.now() + 15_000; Date.now() < until && !refused;) {
+        const h = await c.json('/health');
+        if (/WebSocket/.test(h.upstream?.backoff?.lastBlock?.detail ?? '')) refused = h;
+        else await sleep(300);
+    }
+    check(Boolean(refused) && refused.upstream.backoff.lastBlock.status === 403,
+        `the refused handshake closed the 403/429 gate (${refused?.upstream?.backoff?.lastBlock?.status}, "${refused?.upstream?.backoff?.lastBlock?.detail}")`);
+    upstream.setRefuseSockets(false);
+    let recovered = null;
+    for (const until = Date.now() + 25_000; Date.now() < until && !recovered;) {
+        const h = await c.json('/health');
+        if (h.upstream?.backoff?.state === 'open' && h.feed?.state === 'ok' && h.feed.lastOkSecAgo < refreshSec) recovered = h;
+        else await sleep(500);
+    }
+    check(Boolean(recovered), `after the backoff the feed answers again (${recovered?.feed?.state}, backoff ${recovered?.upstream?.backoff?.state})`);
+
+    section("a page whose socket sends no menu (the site's protocol changed): said in /health, then degraded - never silent");
+    upstream.setSocketMenu(false);
+    const rebuilt = await c.post('/session/refresh');
+    health = await c.json('/health');
+    // (The old session may still take a snapshot during the new page's wait for its menu, so the log is the witness.)
+    check(rebuilt.status === 200 && health.feed?.pageSpeaksIt === false && /\[feed\] #\d+: the page's socket sent no menu within 10s/.test(proxy.log()),
+        `the session is rebuilt all the same; the log and feed.pageSpeaksIt (${health.feed?.pageSpeaksIt}) say why the feed cannot ask`);
+    let silent = null;
+    for (const until = Date.now() + 30_000; Date.now() < until && !silent;) {
+        const h = await c.json('/health');
+        if (h.status === 'degraded' && h.feed?.state === 'stale') silent = h;
+        else await sleep(500);
+    }
+    check(Boolean(silent), `no menu and so no snapshot -> status ${silent?.status}, feed ${silent?.feed?.state}`);
+    upstream.setSocketMenu(true);
+    await c.post('/session/refresh');
+    health = await c.json('/health');
+    check(health.status === 'ready' && health.feed?.state === 'ok' && health.feed.pageSpeaksIt === true,
+        `the menu back: the next session takes its snapshot before it goes live (status ${health.status}, feed ${health.feed?.state})`);
+    health = await c.json('/metrics');
+    check(health.feed?.snapshots >= 3 && health.feed.failed >= 2, `/metrics feed: ${health.feed?.snapshots} snapshots, ${health.feed?.failed} failed refreshes`);
     proxy.kill();
 }
 
@@ -721,6 +876,9 @@ async function mockDiscovery({ upstream, ports, tmp }) {
     const socket = (result.sockets ?? []).find((s) => s.url === `ws://127.0.0.1:${ports.site}${SOCKET_PATH}`);
     check(Boolean(socket) && socket.messages >= 3 && new RegExp(`events: object\\(${SOCKET_EVENTS}\\)`).test(socket.largest?.shape ?? ''),
         `the WebSocket is listed: ${socket ? `${socket.url}, ${socket.messages} messages, largest ${socket.largest?.shape}` : 'missing'}`);
+    const sent = socket?.asked?.find((a) => a.action === 'subscribeToUpcomingEvents');
+    check(sent?.count === 1 && JSON.parse(sent.example).requestId === 'mock-1',
+        `what the page sent on it is listed too: ${socket?.asked?.map((a) => `${a.action} x${a.count}`).join(', ') || 'nothing'}`);
 
     section("a page that never goes network-idle and shows no challenge (as pissbett1's)");
     upstream.setPageMode('busy');
@@ -736,7 +894,7 @@ async function runMock() {
     const base = Number(process.env.MOCK_PORT_BASE) || 18300;
     const ports = {
         site: Number(process.env.MOCK_SITE_PORT) || 9911, api: base + 1, proxies: [base + 11, base + 12, base + 13],
-        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26],
+        instances: [base + 21, base + 22, base + 23, base + 24, base + 25, base + 26, base + 27],
     };
     console.log(`Mock run: fake pissbett1.com on 127.0.0.1:${ports.site}, cross-origin API :${ports.api}, proxies :${ports.proxies.join(', :')}, `
         + `proxy instances :${ports.instances.join(', :')}`);
@@ -757,8 +915,10 @@ async function runMock() {
     const siteOrigin = `http://127.0.0.1:${ports.site}`;
     const direct = { TARGET_ORIGIN: siteOrigin, TARGET_HOME_PATH: MOCK_HOME_PATH, CACHE_SPORTS_PREFIX: MOCK_SPORTS_PREFIX };
     const ctx = { upstream, launch, direct, ports, tmp, homeUrl: `${siteOrigin}${MOCK_HOME_PATH}` };
-    const scenarios = DISCOVER ? [mockDiscovery]
-        : [mockBasicsAndPacing, mockSocketMessages, mockCrossOriginApi, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery];
+    const scenarios = (DISCOVER ? [mockDiscovery]
+        : [mockBasicsAndPacing, mockSocketMessages, mockSportsFeed, mockCrossOriginApi, mockBackoff, mockProxyPool, mockPersistence, mockDiscovery])
+        .filter((scenario) => scenario.name.toLowerCase().includes(ONLY));
+    if (!scenarios.length) check(false, `no mock scenario matches --only ${ONLY}`);
     try {
         for (const scenario of scenarios) {
             try {
@@ -770,6 +930,9 @@ async function runMock() {
             upstream.setPageMode('normal');
             upstream.setChallenge(true);
             upstream.setRefusePages(false);
+            upstream.setRefuseSockets(false);
+            upstream.setSocketMenu(true);
+            upstream.setFeedMode('ok');
             upstream.state.proxies.forEach((_, i) => upstream.setProxyMode(i, 'ok'));
         }
     } finally {

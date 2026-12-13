@@ -32,12 +32,37 @@ const fixture = (i, status) => ({
 const hasClearance = (req) => /(^|;\s*)cf_clearance=/.test(req.headers.cookie || '');
 
 // The socket the page opens (its query string carries a token, which the proxy must not pass on), and what it
-// sends: a text greeting; the match list gzip-compressed in a binary frame after a flag byte (1 = gzip follows,
-// 0 = UTF-8), as pissbett1 does; a flag-0 binary frame; then a small text update every SOCKET_UPDATE_MS.
+// sends: the site's menu (sports, countries, leagues), as pissbett1's socket starts; the match list gzip-compressed
+// in a binary frame after a flag byte (1 = gzip follows, 0 = UTF-8), as pissbett1 does; a flag-0 binary frame; then
+// a small text update every SOCKET_UPDATE_MS. Like pissbett1's, it answers subscribeToSports (proxy.js's sports
+// feed, feed.js) with every match in the asked time range - once per socket: asked again, it sends no events.
 export const SOCKET_PATH = '/uws-player';
 export const SOCKET_QUERY = '?compress=1&token=mock-secret';
 export const SOCKET_EVENTS = 120;
 const SOCKET_UPDATE_MS = 300;
+// The sports feed's matches: FEED_MATCHES football matches in FEED_LEAGUES leagues over the next days, and a few more
+// FAR_MATCHES far ahead (40 days) that a 30-day request leaves out.
+export const FEED_MATCHES = 300;
+export const FEED_LEAGUES = 12;
+const FAR_MATCHES = 5;
+const FOOTBALL = 50;
+const feedLeague = (n) => ({ id: 1001 + n, name: `Mock League ${n + 1}`, country: { id: 1 + (n % 4) }, sport: { id: FOOTBALL } });
+const MENU_LEAGUES = Array.from({ length: FEED_LEAGUES }, (_, n) => feedLeague(n));
+const MENU_COUNTRIES = ['Mockland', 'Testonia', 'Fakeria', 'Stubistan'].map((name, n) => ({ id: n + 1, name }));
+
+function feedMatch(i, nowSec, far = false) {
+    const league = MENU_LEAGUES[i % FEED_LEAGUES];
+    const rate = (x) => Math.round(x * 100) / 100;
+    return {
+        id: 7_000_000 + i, isLive: 0, blocked: 0, startDate: far ? nowSec + 40 * 86_400 + i * 60 : nowSec + 1_800 * (i + 1),
+        sport: { id: FOOTBALL }, country: league.country, league: { id: league.id },
+        team1: { id: 50_000 + 2 * i }, team2: { id: 50_001 + 2 * i }, meta: { markets: 2 },
+        markets: [
+            { key: '1x2||', code: '1x2', handicap: '', param: '', blocked: 0, prices: [{ code: '1', rate: rate(1.5 + (i % 7) / 4), blocked: 0 }, { code: 'X', rate: 3.4, blocked: 0 }, { code: '2', rate: rate(5.2 - (i % 7) / 4), blocked: 0 }] },
+            { key: 'OU|2.5|', code: 'OU', handicap: '2.5', param: '', blocked: 0, prices: [{ code: 'Over', rate: 1.9, blocked: 0 }, { code: 'Under', rate: 1.9, blocked: 0 }] },
+        ],
+    };
+}
 
 function wsFrame(opcode, payload) {
     const n = payload.length;
@@ -45,6 +70,34 @@ function wsFrame(opcode, payload) {
         : n < 65_536 ? Buffer.from([0x80 | opcode, 126, n >> 8, n & 0xff])
             : Buffer.concat([Buffer.from([0x80 | opcode, 127]), (() => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b; })()]);
     return Buffer.concat([head, payload]);
+}
+
+/** The complete frames among what a browser sent so far (masked, unfragmented): { frames: [{ opcode, payload }], rest }. */
+function readClientFrames(buffer) {
+    const frames = [];
+    let offset = 0;
+    while (buffer.length - offset >= 2) {
+        let length = buffer[offset + 1] & 0x7f;
+        let pos = offset + 2;
+        if (length === 126) {
+            if (buffer.length - pos < 2) break;
+            length = buffer.readUInt16BE(pos);
+            pos += 2;
+        } else if (length === 127) {
+            if (buffer.length - pos < 8) break;
+            length = Number(buffer.readBigUInt64BE(pos));
+            pos += 8;
+        }
+        const masked = (buffer[offset + 1] & 0x80) !== 0;
+        if (buffer.length - pos < (masked ? 4 : 0) + length) break;
+        const mask = masked ? buffer.subarray(pos, pos + 4) : null;
+        if (masked) pos += 4;
+        const payload = Buffer.from(buffer.subarray(pos, pos + length));
+        if (mask) for (let i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+        frames.push({ opcode: buffer[offset] & 0x0f, payload });
+        offset = pos + length;
+    }
+    return { frames, rest: buffer.subarray(offset) };
 }
 
 export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], proxyAuth = 'user:pass' }) {
@@ -59,6 +112,11 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         pageMode: 'normal',    // normal | busy: the page also keeps 3 requests open, so it never goes network-idle (as pissbett1's)
         challenge: true,       // false: pages never show the challenge (pissbett1 showed none)
         refusePages: false,    // true: every page (not /api/) answers 403 "Access denied", like a site refusing a client
+        refuseSockets: false,  // true: the socket's handshake answers 403 instead of switching to WebSocket
+        socketMenu: true,      // false: the socket starts with a bare greeting instead of the menu (a changed protocol)
+        feedMode: 'ok',        // ok | silent (subscribeToSports goes unanswered) | empty (answered without matches)
+        feedRequests: 0,       // subscribeToSports requests received
+        lastFeedRequest: null, // the latest one, as sent
         proxies: proxyPorts.map((port) => ({ port, mode: 'ok', requests: 0 })), // mode: ok | dead
     };
     const servers = [];
@@ -67,24 +125,59 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
     function acceptSocket(req, socket) {
         const key = req.headers['sec-websocket-key'];
         if (!key || new URL(req.url, 'http://x').pathname !== SOCKET_PATH) return socket.destroy();
+        if (state.refuseSockets) {
+            socket.end('HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nRetry-After: 1\r\nConnection: close\r\n\r\nAccess denied');
+            return undefined;
+        }
         const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
         socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
         const id = ++state.socketConnections;
         upgraded.add(socket);
         const send = (opcode, payload) => { if (!socket.destroyed) socket.write(wsFrame(opcode, payload)); };
+        const gzipped = (message) => Buffer.concat([Buffer.from([1]), zlib.gzipSync(JSON.stringify(message))]);
         const events = Object.fromEntries(Array.from({ length: SOCKET_EVENTS }, (_, i) => [`event-${i}`, fixture(i, 'SCHEDULED')]));
-        send(1, Buffer.from(JSON.stringify({ wsUuid: `mock-${id}` })));
-        send(2, Buffer.concat([Buffer.from([1]), zlib.gzipSync(JSON.stringify({ action: 'subscribeToUpcomingEvents', requestId: 'mock-1', events, total: SOCKET_EVENTS }))]));
+        send(1, Buffer.from(JSON.stringify(state.socketMenu
+            ? { menu: { prematch: FEED_MATCHES }, sports: [{ id: FOOTBALL, name: 'Football' }], countries: MENU_COUNTRIES, leagues: MENU_LEAGUES, wsUuid: `mock-${id}` }
+            : { wsUuid: `mock-${id}` })));
+        send(2, gzipped({ action: 'subscribeToUpcomingEvents', requestId: 'mock-1', events, total: SOCKET_EVENTS }));
         send(2, Buffer.concat([Buffer.from([0]), Buffer.from(JSON.stringify({ action: 'hello', flag: 0 }))]));
         let n = 0;
         const timer = setInterval(() => send(1, Buffer.from(JSON.stringify({ action: 'update', n: ++n, events: { 'event-0': { minute: n } } }))), SOCKET_UPDATE_MS);
+        let answeredSports = false; // like pissbett1: a socket answers a list once, then only what it has not sent yet (nothing)
+        const ask = (message) => {
+            if (message?.action === 'ping') return send(1, Buffer.from('{"action":"ping"}'));
+            if (message?.action !== 'subscribeToSports') return undefined;
+            state.feedRequests++;
+            state.lastFeedRequest = message;
+            if (state.feedMode === 'silent') return undefined;
+            const receivedAt = Date.now();
+            const nowSec = Math.floor(receivedAt / 1000);
+            const { from = 0, to = 0, sports = [] } = message.payload ?? {};
+            const wanted = sports.some((s) => s?.id === FOOTBALL) && state.feedMode === 'ok' && !answeredSports;
+            const all = [...Array.from({ length: FEED_MATCHES }, (_, i) => feedMatch(i, nowSec)), ...Array.from({ length: FAR_MATCHES }, (_, i) => feedMatch(FEED_MATCHES + i, nowSec, true))];
+            const matches = wanted ? all.filter((e) => e.startDate >= from && e.startDate <= to) : [];
+            answeredSports ||= wanted;
+            const teams = matches.flatMap((e) => [{ id: e.team1.id, name: `Feed Home ${e.id}` }, { id: e.team2.id, name: `Feed Away ${e.id}` }]);
+            return send(2, gzipped({ action: 'subscribeToSports', requestId: message.requestId, events: matches, teams, serverReceivedAt: receivedAt, serverSentAt: Date.now() }));
+        };
+        let pending = Buffer.alloc(0);
+        socket.on('data', (chunk) => { // the page's own frames (masked): subscriptions, pings, close
+            const { frames, rest } = readClientFrames(Buffer.concat([pending, chunk]));
+            pending = rest;
+            for (const { opcode, payload } of frames) {
+                if (opcode === 8) return socket.end(wsFrame(8, Buffer.alloc(0)));
+                if (opcode !== 1) continue;
+                try { ask(JSON.parse(payload.toString('utf8'))); } catch { /* not JSON: ignored, as the site would */ }
+            }
+            return undefined;
+        });
         const gone = () => {
             clearInterval(timer);
             upgraded.delete(socket);
         };
-        socket.on('data', () => {}); // the page's own (masked) frames: subscriptions, close - not needed here
         socket.on('close', gone);
         socket.on('error', gone);
+        return undefined;
     }
 
     // The API. CORS for any origin, without credentials (cross-origin calls must not send cookies).
@@ -201,6 +294,9 @@ export async function startMockUpstream({ sitePort, apiPort, proxyPorts = [], pr
         setPageMode: (mode) => { state.pageMode = mode; },
         setRefusePages: (on) => { state.refusePages = on; },
         setChallenge: (on) => { state.challenge = on; },
+        setRefuseSockets: (on) => { state.refuseSockets = on; },
+        setSocketMenu: (on) => { state.socketMenu = on; },
+        setFeedMode: (mode) => { state.feedMode = mode; },
         dropSockets: () => { for (const socket of upgraded) socket.destroy(); }, // the page doesn't reconnect
         setProxyMode: (index, mode) => { state.proxies[index].mode = mode; },
         hits: (key) => state.hits[key] || 0,

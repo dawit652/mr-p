@@ -96,9 +96,11 @@ size and top-level shape (array length or object keys) - largest first, and prin
 lists every JSON answer, small ones included; `--wait-ms 20000` waits longer for data the page loads
 late. When nothing JSON shows up, its notes say whether the page gets its data another way (React
 Server Components data, or embedded in the HTML). Only GET endpoints under `TARGET_API_BASE` can be
-served. It also lists the page's WebSockets - how many messages each received, their size, and the
-shape of the largest: a site that pushes its data over a socket shows up there, and
-`GET /api/ws/messages` serves it (below).
+served. It also lists the page's WebSockets - how many messages each received, their size, the shape
+of the largest, and what the page sent on it (its requests, such as pissbett1's `subscribeTo...`
+actions): a site that pushes its data over a socket shows up there, and `GET /api/ws/messages` serves it
+(below). If pissbett1 changes how its pages ask (the sports feed's `feed.lastError` would show it), the
+requests listed there are where to start.
 
 **2. Try it through the proxy** with that `curl` line, or with the end-to-end checks:
 
@@ -161,10 +163,75 @@ curl -s "127.0.0.1:8080/api/ws/messages?since=57&session=3"         # only what 
   `reset: true` and fresh data instead of old data forever. Until then `GET /health` answers
   `"status": "degraded"` with `session.websocket.stale: true`; `session.websocket.lastActivityAt` shows
   when the last message came.
-- Only what the session page subscribes to is recorded: to capture another page's data, point
-  `TARGET_HOME_PATH` at that page. No upstream call is made for this endpoint (except a session warmup
-  when there is none), so pacing, backoff and the cache don't apply to it. `GET /health` shows the open
-  sockets and message counts under `session.websocket`.
+- Besides the sports feed's own snapshots (below), only what the session page subscribes to is recorded:
+  to capture another page's data, point `TARGET_HOME_PATH` at that page, or list it in `TARGET_THEN_PATHS`
+  (comma-separated): after the home page the session moves on to each one inside the site, as a visitor
+  does (the page's own link, else the app's router), waits `TARGET_THEN_WAIT_SEC` (8) on each and stays
+  on the last; every page's subscription is recorded. Some pages subscribe only when reached this way
+  (pissbett1's `/en/sport/pre-match/upcoming`, by its link on `/en/sport/pre-match`). pissbett1 (11 Dec
+  2026): `PAGE_VIEWPORT=1366x768` (at Chrome's 800x600 the site's phone layout redirects these pages)
+  and `TARGET_THEN_PATHS=/en/sport/pre-match/today/50,/en/sport/pre-match,/en/sport/pre-match/upcoming`
+  recorded today's football (86 matches, 50 leagues) and the soonest 100 matches (57 leagues) besides
+  the home page's top events (48 matches, 5 leagues) - the sports feed now brings all of them and the
+  rest, so leave `TARGET_THEN_PATHS` out with it. Reading this endpoint makes no upstream call (except a
+  session warmup when there is none), so pacing, backoff and the cache don't apply to it. `GET /health`
+  shows the open sockets and message counts under `session.websocket`.
+
+### Every match: the sports feed (FEED_*)
+
+pissbett1's pages each ask its socket for one list - the home page its top events, the today page today's
+matches, the upcoming page the soonest 100 - and a list's prices are a snapshot taken when it is asked for:
+the site pushes no price changes afterwards. Recording the pages alone gives part of the site, renewed only
+by loading a page again. The sports feed asks the same socket for everything, the way the site's own today
+page asks for one day: `subscribeToSports` for football from now to 30 days ahead. Measured on 11 Dec 2026:
+one answer with every football match the site lists - **1,136 matches in 188 leagues**, the site's own count -
+4.2 MB (0.3 MB on the wire) in under a second, where the pages gave 155 matches in 60 leagues.
+
+- Every `FEED_REFRESH_SEC` (120) the session page opens a socket of its own to the address its own socket
+  uses - the page's origin, cookies and Chrome, as a second tab would - waits for the menu the site sends
+  every new socket, sends the request, and closes the socket once the answer is in. A new socket each time:
+  asked twice, a socket only sends what it has not sent yet (nothing), and the menu that comes with it keeps
+  every league and country name next to each snapshot.
+- Both are recorded like the page's own messages: `GET /api/ws/messages` serves the menu and the answer -
+  `{ action: "subscribeToSports", requestId, events, teams, serverReceivedAt, serverSentAt }`, the shape of
+  the today page's answer. A reader that keeps each list's latest snapshot (Nahubet's) gets every match with
+  no change: each snapshot replaces the last, and its `serverSentAt` says when its prices held.
+- A new session page takes its first snapshot before it goes live, so readers told `reset: true` find every
+  match in the new session's first messages.
+- The feed asks at the address of the page's socket that sent the site's menu (`{ menu, sports, countries,
+  leagues }`). A page whose socket sends no menu - the site's protocol changed - gets `feed.lastError` saying
+  so, and `degraded` once that lasts `FEED_STALE_MIN`, rather than a silently smaller board. For a target
+  other than pissbett1, set `FEED_SPORTS=off`.
+- Nothing is asked while the 403/429 gate is closed, and a socket the site refuses (HTTP 403/429 on its
+  handshake) closes the gate like a refused API call.
+- A refresh with no answer within `FEED_TIMEOUT_SEC` (30), or with no matches, is tried again after 15 s,
+  doubling up to `FEED_REFRESH_SEC`. With no snapshot for `FEED_STALE_MIN` (10; at least two refresh
+  periods), `GET /health` answers `degraded` with `feed.state: "stale"`; the pages' own lists keep coming.
+
+| Setting | Default | What it is |
+|---|---|---|
+| `FEED_SPORTS` | `50` | Sport ids, comma-separated (the menu's `sports`: football is 50); `off` turns the feed off |
+| `FEED_DAYS` | `30` | How far ahead, in days (1-90) |
+| `FEED_REFRESH_SEC` | `120` | A new snapshot this often (5-3600) |
+| `FEED_MARKETS` | `1x2,OU,BTS,AH,DC` | Market codes asked for: the site's own football list (other sports use other codes) |
+| `FEED_TIMEOUT_SEC` | `30` | How long one answer may take |
+| `FEED_STALE_MIN` | `10` | No snapshot for this long: `degraded` (0: never) |
+| `FEED_SOCKET_URL` | | Ask on this `wss://` address instead of the one the session page's own socket uses |
+
+`GET /health` shows it under `feed`: `state` (`ok`, `starting`, `retrying`, `stale`, `waiting` for the first
+live session, `off`), `pageSpeaksIt` (the session page's socket sent the menu), `last` (`matches`, `leagues`,
+`countries`, `teams`, `firstKickoff`, `lastKickoff`,
+`serverSentAt`, `mb`, `ms`), `lastOkSecAgo`, `nextInSec`, `failuresInARow`, `lastError`, `snapshots` and
+`failed`; `/metrics` too. The log has one line per snapshot, e.g.
+`[feed] #1 refresh: 1149 matches in 189 leagues (3.99 MB) in 1327ms` (live, 11 Dec 2026). Nahubet's reader
+(`adapters/pissbett.ts`, unchanged) folded that run's messages into 1,149 matches in 189 leagues, every one
+named and priced.
+
+What it costs the site: one page load per session (`SESSION_MAX_AGE_MIN`, 60) and one short socket every
+two minutes, where fresh prices used to take a page load every 10 minutes (`SESSION_MAX_AGE_MIN=10`). With
+the feed on, a server set up that way should drop `SESSION_MAX_AGE_MIN=10` and `TARGET_THEN_PATHS`
+(`PAGE_VIEWPORT` can stay), then restart. `WS_BUFFER_MB` (20) holds about four snapshots: a reader more than
+about eight minutes behind gets `gap: true` and catches up with the next whole snapshot.
 
 ### pissbett1.com's endpoints
 
@@ -177,8 +244,9 @@ Settings: `TARGET_HOME_PATH=/en/home` (the default) and `TARGET_API_BASE=https:/
 
 | Data | How to get it |
 |---|---|
+| Every upcoming football match with odds, every league | `GET /api/ws/messages` - the sports feed's `subscribeToSports` answer, renewed every 2 minutes ("Every match: the sports feed" above) |
 | Upcoming matches with odds (the home page's top events) | `GET /api/ws/messages` - the home page's socket `wss://sp.pissbett1.com/uws-player` |
-| Sports, countries and leagues (ids and names) | `GET /api/ws/messages` - the socket's first message |
+| Sports, countries and leagues (ids and names) | `GET /api/ws/messages` - the first message of every socket |
 | Match results: finished matches with scores | `GET /api/fetch?endpoint=/api/sportsbook/finished-events?sportId=50&from=...&to=...&limit=50&offset=0` |
 
 **Matches and odds** - the socket's messages, in order:
@@ -194,9 +262,22 @@ Settings: `TARGET_HOME_PATH=/en/home` (the default) and `TARGET_API_BASE=https:/
 - `{ action: "update", ... }`: changes to merge (menu counts, teams, leagues, events), and
   `{ action: "ping" }` heartbeats every few seconds.
 
-Only what the home page subscribes to comes through - its top events. `sp.pissbett1.com`'s own JSON
-endpoints (`/api/player/menu-structure`, `/api/player/markets-template?sportId=`) are out of reach with
-this `TARGET_API_BASE` (`/api/fetch` serves one API host); the socket brings the menu anyway.
+The home page itself subscribes to its top events only; the sports feed asks the socket for every match.
+Its request and answer, and what the pages ask (checked 11 Dec 2026):
+
+- the page asks with `{ action, payload, requestId }` and the answer echoes `requestId`: the home page
+  `subscribeToTopEvents` (`payload.sports: [{ id: 50, codes, limit: 48 }]`; `sports: []` unsubscribes), the
+  upcoming page `subscribeToUpcomingEvents` (`{ sportId: 50, limit: 100, codes }`: `total` 1,200, `hasMore`),
+  the today page `subscribeToSports` (`{ sports: [{ id: 50, type: 1, codes }], from, to }`, Unix seconds) and
+  `getPrematchMenuByDate` (`{ start, unix }`: counts per sport, country and league - the site's own count);
+- `subscribeToSports` answers every match between `from` and `to`, without paging; the feed sends it with
+  `from` now and `to` 30 days ahead, as `requestId` `filter-sports-[50]-<from>-<to>-undefined--<ms>` (the
+  today page's form);
+- a socket answers a list once: the same request again on it answers `events: []`.
+
+`sp.pissbett1.com`'s own JSON endpoints (`/api/player/menu-structure`,
+`/api/player/markets-template?sportId=`) are out of reach with this `TARGET_API_BASE` (`/api/fetch` serves one
+API host); the socket brings the menu anyway.
 
 **Match results** - `/api/sportsbook/finished-events` on `api.pissbett1.com`, what the site's
 results page (`/en/sport/results?tab=finished`) loads:
@@ -230,7 +311,7 @@ CACHE_SPORTS_STALE_MS=3600000
 ### Previous target: narobet.bet's endpoints
 
 Kept for switching back (`TARGET_ORIGIN=https://narobet.bet`, `TARGET_HOME_PATH=/home`,
-`CACHE_SPORTS_PREFIX=/api/sports/fixtures`). Found with discovery on 2026-12-10. Scheduled matches and match results come from the same endpoint,
+`CACHE_SPORTS_PREFIX=/api/sports/fixtures`, `FEED_SPORTS=off` - the sports feed speaks pissbett1's protocol). Found with discovery on 2026-12-10. Scheduled matches and match results come from the same endpoint,
 picked by `status`; both answer `{ fixtures: [...], pagination: { page, limit, total, totalPages } }`,
 and every fixture has `homeTeam`, `awayTeam`, `league`, `status`, `kickoffAt`, `homeScore`,
 `awayScore`, `minute` and `odds` (scores are `null` until kickoff).
@@ -264,7 +345,7 @@ there). If `PROXY_TOKEN` is set, add `-H "X-Proxy-Token: <token>"` to every call
 | `GET /api/fetch?endpoint=/path` | The target's JSON API: `TARGET_API_BASE` + `/path` (cached by rule, `&fresh=1` skips the cache) |
 | `GET /api/ws/messages?since=<next>&session=<sessionId>` | What the session page's WebSockets received ("Data over a WebSocket" above) |
 | `GET /api/observed` | The XHR/fetch calls the site made while loading, with the `?endpoint=` value of each |
-| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, or the WebSocket feed silent for `WS_STALE_SEC`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
+| `GET /health` | Overall `status`: `ready`, `degraded` (lasting trouble only: the 10-minute pause after refusals in a row, the circuit opening a second time, proxies all benched, the WebSocket feed silent for `WS_STALE_SEC`, or no sports-feed snapshot for `FEED_STALE_MIN` - see `feed`), `warming`, `down`. A single 403/429 (gate closed 1-3 min, cached data served meanwhile) stays `ready` - see `upstream.backoff` |
 | `GET /metrics` | Per-endpoint counters, upstream latency, 403/429 rate, pacing, backoff, circuit breaker |
 | `GET /session/status` | Cloudflare clearance present / expiry, last verified, session age, backoff state |
 | `GET /health/proxies` | Every proxy: status, failures, bench time left, its session |
@@ -405,7 +486,8 @@ down. pissbett1 had refused nothing by then; these defaults keep a spell from tu
 ```bash
 npm run test:unit       # the modules on their own (node --test), a few seconds
 node test.js --mock     # everything against a fake pissbett1.com on 127.0.0.1:9911, no live network calls
-                        # (~4 min; also ports 18300-18326 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
+                        # (~5 min; also ports 18300-18327 - MOCK_SITE_PORT / MOCK_PORT_BASE move them)
+node test.js --mock --only feed   # one mock scenario: feed, websocket, backoff, pool, persistence, discovery...
 node test.js --discover # scripts/discover.js against the live target: the candidate endpoints, never fails
 node test.js            # against the running proxy and the live site (about 30 extra upstream calls)
 node test.js --quick    # live, without the pacing checks

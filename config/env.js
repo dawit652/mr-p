@@ -105,6 +105,17 @@ export function loadConfig(env = process.env) {
     if (homeUrl?.origin !== TARGET_ORIGIN) {
         throw new ConfigError(`TARGET_HOME_PATH=${TARGET_HOME_PATH} is invalid: expected a path starting with a single "/", e.g. /en/home`);
     }
+    const viewport = (raw('PAGE_VIEWPORT') ?? '').match(/^(\d{3,4})x(\d{3,4})$/);
+    if (raw('PAGE_VIEWPORT') && !viewport) {
+        throw new ConfigError(`PAGE_VIEWPORT=${raw('PAGE_VIEWPORT')} is invalid: expected WIDTHxHEIGHT, e.g. 1366x768`);
+    }
+    const TARGET_THEN_PATHS = (raw('TARGET_THEN_PATHS') ?? '').split(',').map((p) => p.trim()).filter(Boolean);
+    for (const p of TARGET_THEN_PATHS) {
+        if (!/^\/(?!\/)[^\s\\]*$/.test(p) || new URL(p, TARGET_ORIGIN).origin !== TARGET_ORIGIN) {
+            throw new ConfigError(`TARGET_THEN_PATHS has an invalid path "${p}": expected paths starting with a single "/", `
+                + 'separated by commas, e.g. /en/sport/pre-match/today/50,/en/sport/pre-match/upcoming');
+        }
+    }
     const apiBase = httpUrl('TARGET_API_BASE', TARGET_ORIGIN);
     if (apiBase.search || apiBase.hash || apiBase.username || apiBase.password) {
         throw new ConfigError(`TARGET_API_BASE=${raw('TARGET_API_BASE')} is invalid: expected scheme, host and optionally a path `
@@ -116,6 +127,25 @@ export function loadConfig(env = process.env) {
             + 'e.g. /api/sports/ (without the ?query - rules ignore it)');
     }
 
+    // Sports feed (feed.js): every match of these sports in one snapshot. pissbett1's football is 50; off turns it off.
+    const feedSports = raw('FEED_SPORTS') ?? '50';
+    const FEED_SPORTS = /^(off|none|0)$/i.test(feedSports) ? [] : [...new Set(feedSports.split(',').map((s) => s.trim()))].map(Number);
+    if (FEED_SPORTS.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+        throw new ConfigError(`FEED_SPORTS=${feedSports} is invalid: expected sport ids separated by commas (pissbett1's football is 50), or off`);
+    }
+    const FEED_MARKETS = (raw('FEED_MARKETS') ?? '1x2,OU,BTS,AH,DC').split(',').map((s) => s.trim());
+    if (FEED_MARKETS.some((code) => !/^[A-Za-z0-9_.+-]{1,32}$/.test(code))) {
+        throw new ConfigError(`FEED_MARKETS=${raw('FEED_MARKETS')} is invalid: expected market codes separated by commas, e.g. 1x2,OU,BTS,AH,DC`);
+    }
+    let FEED_SOCKET_URL = null;
+    if (raw('FEED_SOCKET_URL') !== undefined) {
+        try { FEED_SOCKET_URL = new URL(raw('FEED_SOCKET_URL')); } catch { /* reported below */ }
+        if (FEED_SOCKET_URL?.protocol !== 'ws:' && FEED_SOCKET_URL?.protocol !== 'wss:') {
+            throw new ConfigError(`FEED_SOCKET_URL=${raw('FEED_SOCKET_URL')} is invalid: expected a ws:// or wss:// address `
+                + '(leave it out to use the address of the session page\'s own socket)');
+        }
+    }
+
     return Object.freeze({
         // Server
         PORT: number('PORT', 8080, { min: 1, max: 65535, integer: true }),
@@ -125,6 +155,11 @@ export function loadConfig(env = process.env) {
         TARGET_ORIGIN,
         TARGET_HOME_PATH,
         TARGET_HOME_URL: homeUrl.href, // where every session starts
+        // Pages the session page then moves on to inside the site, in order: its socket subscribes to each one's data
+        TARGET_THEN_PATHS,
+        TARGET_THEN_WAIT_MS: number('TARGET_THEN_WAIT_SEC', 8, { min: 1, max: 60 }) * 1000,
+        // The session page's window size; null: Chrome's 800x600, where some sites show their phone layout
+        PAGE_VIEWPORT: viewport ? { width: Number(viewport[1]), height: Number(viewport[2]) } : null,
         TARGET_API_BASE: apiBase.origin + apiBase.pathname.replace(/\/+$/, ''), // /api/fetch calls this + ?endpoint=
         CHROME_PATH: raw('CHROME_PATH') ?? 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
         // Extra Chrome switches, e.g. "--host-resolver-rules=MAP a.test 127.0.0.1 --lang=en" (split before each --)
@@ -171,6 +206,16 @@ export function loadConfig(env = process.env) {
         WS_BUFFER_BYTES: number('WS_BUFFER_MB', 20, { min: 0, above: true }) * 1024 * 1024,
         // A session page whose sockets got data before and then nothing for this long is rebuilt (0 = never)
         WS_STALE_MS: number('WS_STALE_SEC', 120, { min: 0 }) * 1000,
+        // Sports feed (feed.js): every match of FEED_SPORTS from now to FEED_DAYS ahead, one snapshot every FEED_REFRESH_SEC
+        FEED_ENABLED: FEED_SPORTS.length > 0,
+        FEED_SPORTS,
+        FEED_MARKETS,
+        FEED_DAYS: number('FEED_DAYS', 30, { min: 1, max: 90 }),
+        FEED_REFRESH_MS: number('FEED_REFRESH_SEC', 120, { min: 5, max: 3600 }) * 1000,
+        FEED_TIMEOUT_MS: number('FEED_TIMEOUT_SEC', 30, { min: 1, max: 300 }) * 1000,
+        // No snapshot for this long (at least two refresh periods) while the site speaks the protocol: degraded (0 = never)
+        FEED_STALE_MS: number('FEED_STALE_MIN', 10, { min: 0 }) * 60_000,
+        FEED_SOCKET_URL: FEED_SOCKET_URL?.href ?? null, // null: the address of the session page's own socket
         // Files (persist.js)
         STATE_DIR,
         COOKIES_FILE: raw('COOKIES_FILE') ? file('COOKIES_FILE') : path.join(STATE_DIR, 'cookies.json'),

@@ -1,14 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
-import { decodeFrame, socketLabel, SocketLog } from '../websocket.js';
+import { decodeFrame, MAX_MESSAGE_BYTES, socketLabel, SocketLog } from '../websocket.js';
 
 const binary = (...parts) => ({ opcode: 2, payloadData: Buffer.concat(parts.map((p) => Buffer.from(p))).toString('base64') });
 const json = { events: { a: { id: 'a', odds: [1.5, 3.2] } } };
 const text = JSON.stringify(json);
+const asJson = { kind: 'json', body: text, bytes: text.length, value: json };
 
-test('text frames: JSON is passed through as is, anything else stays text', () => {
-    assert.deepEqual(decodeFrame({ opcode: 1, payloadData: text }), { kind: 'json', body: text, bytes: text.length });
+test('text frames: JSON is passed through as is (and parsed once), anything else stays text', () => {
+    assert.deepEqual(decodeFrame({ opcode: 1, payloadData: text }), asJson);
     assert.equal(decodeFrame({ opcode: 1, payloadData: 'hello' }).kind, 'text');
     assert.equal(decodeFrame({ opcode: 1, payloadData: '' }).kind, 'text');
 });
@@ -16,7 +17,7 @@ test('text frames: JSON is passed through as is, anything else stays text', () =
 test('binary frames: gzip (also after a flag byte), zlib, and UTF-8 after a flag byte', () => {
     const gzip = zlib.gzipSync(text);
     for (const frame of [binary([1], gzip), binary(gzip), binary(zlib.deflateSync(text)), binary([0], text), binary(text)]) {
-        assert.deepEqual(decodeFrame(frame), { kind: 'json', body: text, bytes: text.length });
+        assert.deepEqual(decodeFrame(frame), asJson);
     }
 });
 
@@ -25,9 +26,11 @@ test('binary frames that cannot be decoded are kept as base64', () => {
     assert.deepEqual(decodeFrame(binary(raw)), { kind: 'binary', body: raw.toString('base64'), bytes: raw.length });
 });
 
-test('a message that decompresses beyond 16 MB is not decompressed', () => {
-    const bomb = zlib.gzipSync(Buffer.alloc(17 * 1024 * 1024));
+test('a message that decompresses beyond MAX_MESSAGE_BYTES (64 MB) is not decompressed; a snapshot-sized one is', () => {
+    const bomb = zlib.gzipSync(Buffer.alloc(MAX_MESSAGE_BYTES + 1024 * 1024));
     assert.equal(decodeFrame(binary([1], bomb)).kind, 'binary');
+    const big = JSON.stringify({ events: Array.from({ length: 20_000 }, (_, id) => ({ id, pad: 'x'.repeat(900) })) }); // ~18 MB
+    assert.equal(decodeFrame(binary([1], zlib.gzipSync(big))).value.events.length, 20_000);
 });
 
 test('frames without data are ignored', () => {
@@ -109,6 +112,58 @@ test('summary: open sockets, last activity, messages, buffer', () => {
     const { lastActivityAt, ...rest } = log.summary();
     assert.deepEqual(rest, { open: ['ws://x/odds'], messages: 1, lastSeq: 4, kept: 4, bufferMb: 0, dropped: 0 });
     assert.ok(Math.abs(Date.now() - lastActivityAt) < 1000);
+});
+
+test('listeners get every JSON message with its socket - never text or binary ones - and their errors stay theirs', () => {
+    const log = new SocketLog({ maxBytes: 1024 * 1024 });
+    const seen = [];
+    const stop = log.listen((value, info) => seen.push({ value, ...info }));
+    log.listen(() => { throw new Error('a broken listener'); });
+    log.opened('s1', 'wss://feed.example/ws?compress=1&token=x');
+    log.received('s1', { opcode: 1, payloadData: '{"n":1}' });
+    log.received('s1', { opcode: 1, payloadData: 'not json' });
+    log.received('s1', binary([0xff, 0xfe]));
+    assert.deepEqual(seen, [{ value: { n: 1 }, id: 's1', socket: 'wss://feed.example/ws', address: 'wss://feed.example/ws?compress=1&token=x', bytes: 7 }]);
+    assert.equal(log.read().count, 4); // the broken listener did not stop the recording
+    stop();
+    log.received('s1', { opcode: 1, payloadData: '{"n":2}' });
+    assert.equal(seen.length, 1);
+});
+
+test('the full address is kept for addressOf, but never served: entries and the summary show it without its query', () => {
+    const log = new SocketLog({ maxBytes: 1024 * 1024 });
+    log.opened('s1', 'wss://feed.example/ws?token=secret');
+    log.received('s1', { opcode: 1, payloadData: '{}' });
+    assert.equal(log.addressOf('s1'), 'wss://feed.example/ws?token=secret');
+    assert.equal(log.addressOf('nope'), null);
+    assert.ok(!log.read().json.includes('secret'));
+    assert.ok(!JSON.stringify(log.summary()).includes('secret'));
+    log.received('late', { opcode: 1, payloadData: '{}' }); // opened before recording started
+    assert.equal(log.addressOf('late'), null);
+});
+
+test('waitFor: the first matching JSON message from now on, a timeout, or a cancel', async (t) => {
+    const log = new SocketLog({ maxBytes: 1024 * 1024 });
+    log.opened('s', 'ws://x/feed?q=1');
+    const answer = log.waitFor((v) => v.requestId === 'r2', 1_000);
+    log.received('s', { opcode: 1, payloadData: '{"requestId":"r1"}' });
+    log.received('s', binary([1], zlib.gzipSync('{"requestId":"r2","events":[1,2]}')));
+    const got = await answer;
+    assert.deepEqual([got.value.events, got.socket, got.address, got.id], [[1, 2], 'ws://x/feed', 'ws://x/feed?q=1', 's']);
+    assert.equal(log.listeners.size, 0, 'a settled wait stops listening');
+
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const late = log.waitFor(() => true, 30_000);
+    t.mock.timers.tick(30_000);
+    await assert.rejects(late, /no answer within 30s/);
+    t.mock.timers.reset();
+
+    const abort = new AbortController();
+    const cancelled = log.waitFor(() => true, 30_000, { signal: abort.signal });
+    abort.abort(new Error('session closed'));
+    await assert.rejects(cancelled, /session closed/);
+    await assert.rejects(log.waitFor(() => true, 30_000, { signal: AbortSignal.abort() }), /aborted|cancelled/i);
+    assert.equal(log.listeners.size, 0);
 });
 
 test('activity: a socket opening or a message counts, a socket closing does not', (t) => {

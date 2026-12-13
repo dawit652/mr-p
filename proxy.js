@@ -14,6 +14,7 @@ import { BlockBackoff, parseRetryAfter } from './session.js';
 import { CookieStore, clearanceInfo, isExpired, pickCookie } from './persist.js';
 import { cookieForHosts, endpointPathUnder, targetHosts } from './target.js';
 import { SocketLog } from './websocket.js';
+import { FeedState, isSiteMenu, openFeedSocket, sportsRequest, summarizeSnapshot } from './feed.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -114,6 +115,7 @@ const cookieStore = new CookieStore({
     file: config.COOKIES_FILE, legacyFiles: [path.join(config.STATE_DIR, `cookies-${PORT}.json`)], logger,
 });
 const cookiesOnDisk = cookieStore.load();
+const feed = new FeedState({ refreshMs: config.FEED_REFRESH_MS, timeoutMs: config.FEED_TIMEOUT_MS, staleMs: config.FEED_STALE_MS });
 
 // ---------------------------------------------------------------------------
 // State
@@ -137,6 +139,7 @@ const routes = new Map(); // "direct" / "proxy:host:port" -> route
 let server = null;
 let watchdogTimer = null;
 let cookieTimer = null;
+let feedTimer = null;
 let orphanSweep = Promise.resolve(); // browsers launch only after leftover Chrome processes are gone
 
 // ---------------------------------------------------------------------------
@@ -486,11 +489,25 @@ async function watchSockets(page, socketLog) {
             logEvery(60_000, 'ws-record', logWarn, `[session] could not record a WebSocket message: ${err.message}`);
         }
     };
+    // A socket the site refuses (HTTP 403/429 instead of the switch to WebSocket) is a refusal like an API call's: every
+    // route backs off. Chrome reports it as the handshake's answer, or only as a frame error naming the code.
+    const refused = (requestId, status, retryAfterValue) => backoff.record(status, {
+        retryAfterMs: parseRetryAfter(retryAfterValue), detail: `WebSocket ${socketLog.sockets.get(requestId)?.url ?? 'handshake'}`,
+    });
     try {
         const cdp = await page.createCDPSession();
         cdp.on('Network.webSocketCreated', safely(({ requestId, url }) => socketLog.opened(requestId, url)));
         cdp.on('Network.webSocketFrameReceived', safely(({ requestId, response }) => socketLog.received(requestId, response)));
         cdp.on('Network.webSocketClosed', safely(({ requestId }) => socketLog.closed(requestId)));
+        cdp.on('Network.webSocketHandshakeResponseReceived', safely(({ requestId, response }) => {
+            if (response?.status !== 403 && response?.status !== 429) return;
+            const headers = Object.entries(response.headers ?? {});
+            refused(requestId, response.status, headers.find(([name]) => name.toLowerCase() === 'retry-after')?.[1]);
+        }));
+        cdp.on('Network.webSocketFrameError', safely(({ requestId, errorMessage }) => {
+            const code = /handshake.*response code:?\s*(403|429)\b/i.exec(errorMessage ?? '')?.[1];
+            if (code) refused(requestId, Number(code));
+        }));
         await cdp.send('Network.enable');
     } catch (err) {
         logWarn(`[session] not recording this page's WebSocket messages: ${err.message}`);
@@ -510,6 +527,13 @@ const SETTLE_MS = 10_000;
 const settle = (page, ms = SETTLE_MS) => page.waitForNetworkIdle({ idleTime: 500, concurrency: 2, timeout: Math.max(1, ms) }).catch(() => {});
 // Warmup errors that point at the proxy rather than at the site.
 const PROXY_FAULT = /ERR_(PROXY|TUNNEL|EMPTY_RESPONSE|CONNECTION_(RESET|CLOSED|REFUSED|FAILED|TIMED_OUT)|TIMED_OUT|INVALID_AUTH_CREDENTIALS|SOCKS)|Navigation timeout|answered HTTP 5\d\d/i;
+// How long a new page waits for the site's menu on its socket before its first feed snapshot (firstFeedSnapshot).
+const FEED_MENU_WAIT_MS = 10_000;
+// How long a whole warmup may take (buildSession): the page load, a challenge, settling, TARGET_THEN_PATHS and the
+// feed's first snapshot - each bounded on its own - plus a minute for cookies and to spare.
+const SESSION_BUILD_LIMIT_MS = REQUEST_TIMEOUT_MS + 30_000 + SETTLE_MS
+    + config.TARGET_THEN_PATHS.length * (config.TARGET_THEN_WAIT_MS + PROBE_TIMEOUT_MS)
+    + (config.FEED_ENABLED ? FEED_MENU_WAIT_MS + config.FEED_TIMEOUT_MS + PROBE_TIMEOUT_MS : 0) + 60_000;
 
 async function waitForChallengeToClear(page, timeoutMs) {
     const deadline = Date.now() + timeoutMs;
@@ -544,10 +568,13 @@ async function createSession(route, browser) {
     const session = {
         id: ++sessionSeq, route, page, browser, createdAt: Date.now(), lastVerifiedAt: 0, challengeSolved: false,
         inflight: 0, dead: false, retired: false, socketLog: new SocketLog({ maxBytes: config.WS_BUFFER_BYTES }),
+        feed: null, // the sports feed on this page (watchFeed)
     };
+    watchFeed(session); // before the page loads: the site's menu is the first thing its socket receives
     try {
         if (route.proxy?.username) await page.authenticate({ username: route.proxy.username, password: route.proxy.password });
         await page.setUserAgent(pool.userAgent);
+        if (config.PAGE_VIEWPORT) await page.setViewport(config.PAGE_VIEWPORT);
         watchApiTraffic(page);
         await watchSockets(page, session.socketLog); // before the page loads, so its sockets are seen from the start
         page.on('error', (err) => markSessionBroken(session, `page crashed: ${err.message}`));
@@ -570,6 +597,9 @@ async function createSession(route, browser) {
         }
         if (!(await waitForChallengeToClear(page, 30_000))) throw new Error('challenge page still showing after 30s');
         await settle(page); // the page's API calls, cookies and sockets
+        await visitThenPaths(session);
+        // Before the session goes live: readers that start over with it (reset: true) find every match at once.
+        await firstFeedSnapshot(session);
         session.lastVerifiedAt = Date.now();
         pool.everWarm = true;
         await snapshotCookies(route, { browser, force: true });
@@ -581,8 +611,55 @@ async function createSession(route, browser) {
         return session;
     } catch (err) {
         session.retired = true; // closing it below is not a breakage
+        stopFeed(session);
         await page.close().catch(() => {});
         throw err;
+    }
+}
+
+/**
+ * createSession, bounded as a whole: a warmup that hangs (a renderer that stops answering between Puppeteer's own
+ * timeouts) must never hold the route's refresh - and so every later refresh - forever. A session that comes in
+ * after the limit is closed.
+ */
+async function buildSession(route, browser) {
+    const building = createSession(route, browser);
+    try {
+        return await withTimeout(building, SESSION_BUILD_LIMIT_MS, `session warmup took longer than ${Math.round(SESSION_BUILD_LIMIT_MS / 1000)}s`);
+    } catch (err) {
+        building.then((late) => {
+            late.retired = true;
+            stopFeed(late);
+            late.page.close().catch(() => {});
+        }, () => {});
+        throw err;
+    }
+}
+
+// TARGET_THEN_PATHS: after the home page, the session page moves on to these pages one after another inside the site,
+// as a visitor does - by the page's own link when it shows one, else through the app's router (pushState, popstate) -
+// so the single-page app keeps its socket and subscribes to each page's data, which GET /api/ws/messages records like
+// the home page's. Some pages subscribe only when reached this way, not when loaded directly. The page stays on the
+// last one. A step that fails is logged and skipped; it never fails the session.
+async function visitThenPaths(session) {
+    for (const path of config.TARGET_THEN_PATHS) {
+        try {
+            const how = await withTimeout(session.page.evaluate((p) => {
+                const link = [...document.querySelectorAll('a[href]')].find((a) => a.getAttribute('href') === p);
+                if (link) {
+                    link.click();
+                    return 'its link';
+                }
+                history.pushState({}, '', p);
+                dispatchEvent(new PopStateEvent('popstate', { state: {} }));
+                return 'the router';
+            }, path), PROBE_TIMEOUT_MS, 'page did not answer');
+            await sleep(config.TARGET_THEN_WAIT_MS);
+            const at = await session.page.evaluate(() => location.pathname).catch(() => '?');
+            log(`[session] #${session.id} moved on to ${path} by ${how}${at === path ? '' : ` - but the page is at ${at}`}`);
+        } catch (err) {
+            logWarn(`[session] #${session.id} could not move on to ${path}: ${err.message}`);
+        }
     }
 }
 
@@ -590,6 +667,7 @@ function markSessionBroken(session, reason) {
     if (session.dead || session.retired) return;
     session.dead = true;
     session.retired = true;
+    stopFeed(session);
     session.page.close().catch(() => {}); // frees a hung renderer right away; calls on it fail over to the next session
     const { route } = session;
     if (session !== route.session || route.removed || pool.shuttingDown) return;
@@ -599,6 +677,7 @@ function markSessionBroken(session, reason) {
 
 async function retireSession(session) {
     session.retired = true;
+    stopFeed(session);
     const until = Date.now() + REQUEST_TIMEOUT_MS;
     while (session.inflight > 0 && !session.dead && Date.now() < until) await sleep(250); // let running calls finish
     await session.page.close().catch(() => {});
@@ -652,7 +731,7 @@ function refreshRoute(route, reason, { newBrowser = false, manual = false } = {}
         log(`[session] ${route.label}: refreshing (${reason})${replace ? ' in a new browser' : ''}`);
         try {
             const browser = replace ? await replaceBrowser(seenGeneration) : pool.browser;
-            const session = await createSession(route, browser);
+            const session = await buildSession(route, browser);
             const old = route.session;
             route.session = session;
             route.refreshes++;
@@ -741,7 +820,9 @@ function socketsStale(route, session, now = Date.now()) {
     if (!config.WS_STALE_MS) return false;
     const { socketLog } = session;
     if (socketLog.sockets.size) route.usesSockets = true;
-    return route.usesSockets && now - Math.max(session.createdAt, socketLog.lastActivityAt) > config.WS_STALE_MS;
+    // While the feed runs, its own sockets bring data every FEED_REFRESH_SEC: quiet is only stale beyond that.
+    const staleMs = feedReady(session) ? Math.max(config.WS_STALE_MS, config.FEED_REFRESH_MS + config.FEED_TIMEOUT_MS + 30_000) : config.WS_STALE_MS;
+    return route.usesSockets && now - Math.max(session.createdAt, socketLog.lastActivityAt) > staleMs;
 }
 
 async function checkRoute(route) {
@@ -797,6 +878,130 @@ function startWatchdog() {
         if (!pool.shuttingDown) watchdogTimer = setTimeout(tick, WATCHDOG_INTERVAL_MS);
     };
     watchdogTimer = setTimeout(tick, WATCHDOG_INTERVAL_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Sports feed (feed.js): every match of FEED_SPORTS in one snapshot, renewed every FEED_REFRESH_SEC on the session
+// page in use - each time a socket of its own, opened inside the page, answered and closed
+// ---------------------------------------------------------------------------
+
+const FEED_TICK_MS = 2_000;
+const feedSettings = {
+    sports: config.FEED_SPORTS, days: config.FEED_DAYS, refreshSec: config.FEED_REFRESH_MS / 1000, markets: config.FEED_MARKETS,
+};
+
+/** Whether the feed can ask on this page: it knows the address, and the page's socket spoke the site's protocol. */
+const feedReady = (session) => Boolean(config.FEED_ENABLED && session.feed?.url && (session.feed.menuAt || config.FEED_SOCKET_URL));
+
+/** A session page's feed state. Its socket that sends the site's menu speaks the feed's protocol: the feed asks there. */
+function watchFeed(session) {
+    session.feed = { url: config.FEED_SOCKET_URL, menuAt: 0, okAt: 0, attempts: 0, running: false, abort: null };
+    if (!config.FEED_ENABLED) return;
+    session.socketLog.listen((value, { address }) => {
+        if (!isSiteMenu(value)) return;
+        session.feed.menuAt ||= Date.now();
+        if (!config.FEED_SOCKET_URL && address) session.feed.url = address;
+        feed.activate();
+    });
+}
+
+/** Cancels the feed's wait on a session that is going away - not a feed failure. */
+function stopFeed(session) {
+    session.feed?.abort?.abort(new Error('session closed'));
+}
+
+/**
+ * One snapshot on `session`: a socket of its own inside the page, the site's menu, the request, the answer - recorded
+ * in the session's log like the page's own messages - then the socket closed. Resolves to the counts, or null.
+ */
+async function refreshFeed(session, why) {
+    const state = session.feed;
+    if (!feedReady(session) || state.running || session.retired) return null;
+    state.running = true;
+    state.attempts++;
+    feed.started();
+    const t0 = Date.now();
+    const request = sportsRequest({ sports: config.FEED_SPORTS, markets: config.FEED_MARKETS, days: config.FEED_DAYS, nowMs: t0 });
+    const abort = new AbortController();
+    state.abort = abort;
+    const answer = session.socketLog.waitFor((v) => v?.requestId === request.requestId, config.FEED_TIMEOUT_MS, { signal: abort.signal });
+    answer.catch(() => {}); // awaited below, or abandoned when the socket could not be opened
+    let socket = null;
+    let finished = false;
+    const close = (handle) => handle.evaluate((ws) => ws.close()).catch(() => {}).finally(() => handle.dispose().catch(() => {}));
+    try {
+        // The socket closes itself after its own limit too, should this process lose track of it.
+        const opening = session.page.evaluateHandle(openFeedSocket, state.url, request.text, config.FEED_TIMEOUT_MS + 5_000);
+        opening.then((handle) => { if (finished) close(handle); else socket = handle; }, () => {});
+        await withTimeout(opening, PROBE_TIMEOUT_MS, 'the page did not open the socket');
+        const { value, bytes } = await answer;
+        const counts = { ...summarizeSnapshot(value), mb: Number((bytes / 1048576).toFixed(2)), ms: Date.now() - t0, sessionId: session.id };
+        // A socket of its own gets the whole list: none at all means the site's request or catalogue changed.
+        if (!counts.matches) throw new Error('the site answered with no matches');
+        if (value.hasMore === true) {
+            logEvery(10 * 60_000, 'feed-part', logWarn, `[feed] the site answered part of the list (${counts.matches} of ${value.total ?? '?'}) - its request may have changed`);
+        }
+        state.okAt = Date.now();
+        feed.succeeded(counts);
+        log(`[feed] #${session.id} ${why}: ${counts.matches} matches in ${counts.leagues} leagues (${counts.mb} MB) in ${counts.ms}ms`);
+        return counts;
+    } catch (err) {
+        abort.abort(err);
+        if (session.retired || pool.shuttingDown) return null; // going away: not the feed's failure
+        const waitMs = feed.fail(err.message);
+        logWarn(`[feed] #${session.id} ${why}: no snapshot (${err.message}) - next try in ${Math.round(waitMs / 1000)}s`);
+        return null;
+    } finally {
+        finished = true;
+        state.running = false;
+        if (state.abort === abort) state.abort = null;
+        if (socket) close(socket);
+    }
+}
+
+/** A new session page's first snapshot, once its socket sent the site's menu (createSession). Never fails the session. */
+async function firstFeedSnapshot(session) {
+    if (!config.FEED_ENABLED || !backoff.check().open) return;
+    for (const until = Date.now() + FEED_MENU_WAIT_MS; !feedReady(session) && Date.now() < until && !session.retired;) await sleep(200);
+    if (feedReady(session)) {
+        await refreshFeed(session, 'first snapshot');
+        return;
+    }
+    // Without the menu the feed knows neither that the site still speaks its protocol nor where to ask: this shows in
+    // /health (feed.lastError), and once it lasts FEED_STALE_MIN, as degraded.
+    const why = `the page's socket sent no menu within ${FEED_MENU_WAIT_MS / 1000}s - has the site's protocol changed? (FEED_SPORTS=off turns the feed off)`;
+    feed.fail(why);
+    logWarn(`[feed] #${session.id}: ${why}`);
+}
+
+/** Every FEED_TICK_MS: a snapshot on the session in use when one is due - never while the 403/429 gate is closed. */
+function feedTick() {
+    const route = primaryRoute();
+    const session = hasLiveSession(route) ? route.session : null;
+    if (!session || !backoff.check().open) {
+        feed.hold(); // nothing may run now - not the feed's failure (/health shows why)
+        return;
+    }
+    // From the first live session on, the feed is expected: a site that stops sending its menu (a changed protocol)
+    // must not leave it waiting in silence - FEED_STALE_MIN later /health says degraded.
+    feed.activate();
+    if (!feedReady(session) || session.feed.running) return;
+    // A page without a snapshot of its own asks at once; after that, the feed's schedule decides.
+    if (session.feed.attempts > 0 && Date.now() < feed.nextAt) return;
+    refreshFeed(session, session.feed.attempts ? 'refresh' : 'first snapshot').catch(() => {});
+}
+
+function startFeed() {
+    if (!config.FEED_ENABLED) return;
+    const tick = () => {
+        try {
+            feedTick();
+        } catch (err) {
+            logEvery(60_000, 'feed-tick', logError, '[feed] tick failed:', err.message);
+        }
+        if (!pool.shuttingDown) feedTimer = setTimeout(tick, FEED_TICK_MS);
+    };
+    feedTimer = setTimeout(tick, FEED_TICK_MS);
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,15 +1530,16 @@ function sendEntry(res, entry, state) {
 
 /**
  * `degraded` only for trouble that lasts: the 10-minute pause after refusals in a row, the circuit opening again,
- * proxies all benched, a WebSocket feed gone quiet. A single refusal (the gate closed for a minute or three) or a
- * first circuit opening is over by the caller's next read and answered from cache meanwhile - reported as degraded,
- * it raised outage alerts for minutes in which nothing was missing (mr-z1, 10-11 Dec 2026).
+ * proxies all benched, a WebSocket feed gone quiet, no sports-feed snapshot for FEED_STALE_MIN. A single refusal (the
+ * gate closed for a minute or three) or a first circuit opening is over by the caller's next read and answered from
+ * cache meanwhile - reported as degraded, it raised outage alerts for minutes in which nothing was missing (mr-z1,
+ * 10-11 Dec 2026).
  */
 function overallStatus() {
     const primary = primaryRoute();
     if (!hasLiveSession(primary)) return [...routes.values()].some((r) => r.refreshing) ? 'warming' : 'down';
     const degraded = backoff.check().paused || (breaker.state === 'open' && breaker.opens > 1) || proxyPool.snapshot().fallbackToDirect
-        || socketsStale(primary, primary.session);
+        || socketsStale(primary, primary.session) || feed.stale();
     return degraded ? 'degraded' : 'ready';
 }
 
@@ -1384,7 +1590,7 @@ app.get('/health', (req, res) => {
     const proxies = proxyPool.snapshot();
     res.json({
         status: overallStatus(),
-        target: { origin: TARGET_ORIGIN, homeUrl: TARGET_HOME_URL, apiBase: TARGET_API_BASE },
+        target: { origin: TARGET_ORIGIN, homeUrl: TARGET_HOME_URL, thenPaths: config.TARGET_THEN_PATHS, apiBase: TARGET_API_BASE },
         browser: {
             connected: Boolean(pool.browser?.connected),
             pid: pool.browser?.process()?.pid ?? null,
@@ -1412,6 +1618,7 @@ app.get('/health', (req, res) => {
             apiBaseSeen: apiBaseSeen(),
             websocket: s ? { ...s.socketLog.summary(), lastActivityAt: iso(s.socketLog.lastActivityAt), stale: socketsStale(primary, s, now) } : null,
         },
+        feed: { ...feed.snapshot({ enabled: config.FEED_ENABLED, settings: feedSettings }), pageSpeaksIt: s ? feedReady(s) : null },
         upstream: {
             circuit: breaker.state,
             failuresInARow: breaker.failures,
@@ -1518,6 +1725,7 @@ app.get('/metrics', (req, res) => {
         ...telemetry.snapshot(),
         circuitBreaker: { state: breaker.state, trips: breaker.trips, failuresInARow: breaker.failures },
         backoff: backoff.snapshot(),
+        feed: feed.snapshot({ enabled: config.FEED_ENABLED, settings: feedSettings }),
         pacing: pacer.stats(),
         cache: {
             entries: cache.entries.size, sizeMb: Number((cache.bytes / 1048576).toFixed(2)),
@@ -1708,12 +1916,28 @@ server = app.listen(PORT, HOST, async (err) => {
     log(`[pacing] ${jitterLo}-${jitterHi}ms jitter and at least ${config.REQUEST_MIN_INTERVAL_MS}ms between upstream calls; `
         + `403/429 backoff ${config.BLOCK_BACKOFF_STEPS_MS.map((ms) => `${ms / 1000}s`).join(' -> ')} -> pause ${config.BLOCK_PAUSE_MS / 60_000} min`);
     if (cookiesOnDisk) log(`[cookies] read ${relative(cookiesOnDisk.file)} (${cookiesOnDisk.routes.join(', ') || 'empty'})`);
+    if (config.FEED_ENABLED) {
+        log(`[feed] every match of sport${config.FEED_SPORTS.length > 1 ? 's' : ''} ${config.FEED_SPORTS.join(', ')} for the next `
+            + `${config.FEED_DAYS} days (markets ${config.FEED_MARKETS.join(', ')}), a new snapshot every ${config.FEED_REFRESH_MS / 1000}s, `
+            + "once the session page's socket speaks the site's protocol");
+        if (config.TARGET_THEN_PATHS.length) {
+            logWarn('[feed] TARGET_THEN_PATHS repeats part of what the feed brings, and the today page answers with the feed\'s own '
+                + 'action (subscribeToSports): readers that keep one list per action see its smaller list until the next snapshot - remove them');
+        }
+        if (SESSION_MAX_AGE_MS < 30 * 60_000) {
+            logWarn(`[feed] SESSION_MAX_AGE_MIN=${SESSION_MAX_AGE_MS / 60_000}: the feed renews prices every ${config.FEED_REFRESH_MS / 1000}s, `
+                + 'so session pages need not be rebuilt this often - each rebuild loads the page again and makes readers start over (default 60)');
+        }
+    } else {
+        log('[feed] off (FEED_SPORTS=off): only what the session page asks for itself is recorded');
+    }
     orphanSweep = killOrphanedChrome(); // must finish before our own Chrome starts, or it would match it
     await orphanSweep;
     const first = primaryRoute();
     getSession(first).catch((e) => logError('[startup] first session failed - the watchdog keeps retrying:', e.message));
     if (PROXY_MODE !== 'direct' && config.PROXY_WARM_ON_START) warmProxies(first);
     startWatchdog();
+    startFeed();
     cookieTimer = setInterval(() => saveCookies('periodic save').catch(() => {}), config.COOKIE_SAVE_INTERVAL_MS);
     cookieTimer.unref();
 });
@@ -1723,6 +1947,7 @@ async function shutdown(reason, code = 0) {
     pool.shuttingDown = true;
     log(`[${reason}] shutting down`);
     clearTimeout(watchdogTimer);
+    clearTimeout(feedTimer);
     clearInterval(cookieTimer);
     server?.close();
     if (pool.everWarm) {

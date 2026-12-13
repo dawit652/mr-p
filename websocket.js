@@ -1,9 +1,11 @@
-// What a page receives over its own WebSockets, read through the Chrome DevTools Protocol (Network.webSocket*
-// events) - nothing is injected into the page and nothing is sent. Shared by proxy.js (GET /api/ws/messages)
+// What a page receives over its WebSockets, read through the Chrome DevTools Protocol (Network.webSocket*
+// events) - the recording injects nothing into the page and sends nothing. Shared by proxy.js (GET /api/ws/messages)
 // and scripts/discover.js. Messages pass through as the site sent them; parsing them is up to the caller.
 import zlib from 'node:zlib';
 
-const MAX_MESSAGE_BYTES = 16 * 1024 * 1024; // decompressed; a larger message stays undecoded (base64)
+// Decompressed; a larger message stays undecoded (base64). pissbett1's every-football-match snapshot (feed.js) was
+// 4.2 MB on 11 Dec 2026, so this leaves room for busy weekends and more sports.
+export const MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 const MAX_HEADER = 4; // binary payloads often start with a type/flag byte (pissbett1: 1 = gzip follows, 0 = UTF-8)
 const OVERHEAD = 64;  // bytes counted per entry on top of its body (seq, time, socket)
 const KEEP_CLOSED = 20;
@@ -20,12 +22,13 @@ export function socketLabel(url) {
 }
 
 function classify(text) {
+    let value;
     try {
-        JSON.parse(text);
-        return { kind: 'json', body: text, bytes: Buffer.byteLength(text) };
+        value = JSON.parse(text);
     } catch {
         return { kind: 'text', body: text, bytes: Buffer.byteLength(text) };
     }
+    return { kind: 'json', body: text, bytes: Buffer.byteLength(text), value };
 }
 
 /** A binary payload as text: gzip (also after a short header), zlib, or UTF-8 after a short header; else null. */
@@ -55,8 +58,8 @@ function unpack(raw) {
 
 /**
  * A received frame as CDP reports it - { opcode, payloadData }: the text for opcode 1, base64 for opcode 2 - as
- * { kind, body, bytes }: 'json' (body is the JSON text, checked once and passed through as is), 'text', or
- * 'binary' (base64, when it couldn't be decoded). null for frames that carry no data.
+ * { kind, body, bytes }: 'json' (body is the JSON text, passed through as is, and `value` what it parses to),
+ * 'text', or 'binary' (base64, when it couldn't be decoded). null for frames that carry no data.
  */
 export function decodeFrame({ opcode, payloadData } = {}) {
     if (opcode === 1) return classify(String(payloadData ?? ''));
@@ -86,8 +89,11 @@ export class SocketLog {
         this.bytes = 0;
         this.seq = 0;          // number of the newest entry
         this.dropped = 0;      // entries dropped to stay within maxBytes
-        this.sockets = new Map(); // CDP requestId -> { url, openedAt, closedAt, messages, bytes }
+        // CDP requestId -> { url, address, openedAt, closedAt, messages, bytes }. `url` is the address without its
+        // query string, which may carry tokens: only `url` is ever served or logged; `address` is for feed.js.
+        this.sockets = new Map();
         this.lastActivityAt = 0;  // last socket opened or message received (proxy.js: a quiet feed means a broken one)
+        this.listeners = new Set(); // called with each JSON message (listen / waitFor)
     }
 
     push(entry, bodyBytes) {
@@ -103,7 +109,7 @@ export class SocketLog {
     socket(id, url) {
         let s = this.sockets.get(id);
         if (!s) {
-            s = { url: socketLabel(url), openedAt: Date.now(), closedAt: null, messages: 0, bytes: 0 };
+            s = { url: socketLabel(url), address: url ? String(url) : null, openedAt: Date.now(), closedAt: null, messages: 0, bytes: 0 };
             this.sockets.set(id, s);
         }
         return s;
@@ -119,10 +125,51 @@ export class SocketLog {
         const frame = decodeFrame(response);
         if (!frame) return;
         this.lastActivityAt = Date.now();
-        const s = this.socket(id, 'unknown'); // a socket opened before recording started
+        const s = this.socket(id, null); // null: a socket opened before recording started ("unknown")
         s.messages++;
         s.bytes += frame.bytes;
         this.push({ socket: s.url, kind: frame.kind, body: frame.body }, frame.bytes);
+        if (frame.kind !== 'json' || !this.listeners.size) return;
+        const info = { id, socket: s.url, address: s.address, bytes: frame.bytes };
+        for (const listener of [...this.listeners]) {
+            try {
+                listener(frame.value, info);
+            } catch { /* a listener's trouble is its own; the log goes on */ }
+        }
+    }
+
+    /** Calls fn(value, { id, socket, address, bytes }) with every JSON message from now on. Returns the unsubscribe. */
+    listen(fn) {
+        this.listeners.add(fn);
+        return () => this.listeners.delete(fn);
+    }
+
+    /**
+     * The next JSON message for which match(value) is true, as { value, id, socket, address, bytes } - rejects after
+     * `timeoutMs`, or at once when `signal` aborts.
+     */
+    waitFor(match, timeoutMs, { signal } = {}) {
+        return new Promise((resolve, reject) => {
+            let stop = () => {};
+            const done = (settle, result) => {
+                stop();
+                clearTimeout(timer);
+                signal?.removeEventListener('abort', aborted);
+                settle(result);
+            };
+            const aborted = () => done(reject, signal.reason instanceof Error ? signal.reason : new Error('cancelled'));
+            const timer = setTimeout(() => done(reject, new Error(`no answer within ${Math.round(timeoutMs / 1000)}s`)), timeoutMs);
+            stop = this.listen((value, info) => {
+                if (match(value)) done(resolve, { value, ...info });
+            });
+            if (signal?.aborted) aborted();
+            else signal?.addEventListener('abort', aborted, { once: true });
+        });
+    }
+
+    /** The full address (query string included) of a socket - for opening another like it, never for serving. */
+    addressOf(id) {
+        return this.sockets.get(id)?.address ?? null;
     }
 
     closed(id) {

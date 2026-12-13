@@ -15,7 +15,7 @@ import puppeteer from 'puppeteer';
 import { config } from '../config/env.js';
 import { CookieStore, clearanceInfo, isExpired } from '../persist.js';
 import { cookieForHosts, endpointPathUnder, targetHosts } from '../target.js';
-import { SocketLog } from '../websocket.js';
+import { decodeFrame, SocketLog } from '../websocket.js';
 
 const { TARGET_ORIGIN, TARGET_HOME_URL, TARGET_API_BASE, CHROME_PATH, CHROME_EXTRA_ARGS, REQUEST_TIMEOUT_MS } = config;
 
@@ -89,9 +89,14 @@ async function waitForChallengeToClear(page, timeoutMs) {
     return false;
 }
 
-/** Records what the page's WebSockets receive, as proxy.js does for GET /api/ws/messages. */
+/**
+ * Records what the page's WebSockets receive, as proxy.js does for GET /api/ws/messages - and what the page sends on
+ * them: a site that answers requests over its socket (pissbett1's subscribeTo... actions, feed.js) shows its
+ * requests there. Returns { socketLog, sent }: sent is socket address -> action -> { count, example }.
+ */
 async function watchSockets(page) {
     const socketLog = new SocketLog({ maxBytes: 64 * 1024 * 1024 });
+    const sent = new Map();
     const safely = (record) => (event) => {
         try { record(event); } catch { /* one unreadable frame doesn't stop discovery */ }
     };
@@ -99,15 +104,25 @@ async function watchSockets(page) {
     cdp.on('Network.webSocketCreated', safely(({ requestId, url }) => socketLog.opened(requestId, url)));
     cdp.on('Network.webSocketFrameReceived', safely(({ requestId, response }) => socketLog.received(requestId, response)));
     cdp.on('Network.webSocketClosed', safely(({ requestId }) => socketLog.closed(requestId)));
+    cdp.on('Network.webSocketFrameSent', safely(({ requestId, response }) => {
+        const frame = decodeFrame(response);
+        if (frame?.kind !== 'json') return;
+        const url = socketLog.sockets.get(requestId)?.url ?? 'unknown';
+        const action = typeof frame.value?.action === 'string' ? frame.value.action : '(no action)';
+        const byAction = sent.get(url) ?? new Map();
+        const seen = byAction.get(action) ?? { count: 0, example: frame.body.slice(0, 400) };
+        seen.count++;
+        sent.set(url, byAction.set(action, seen));
+    }));
     await cdp.send('Network.enable');
-    return socketLog;
+    return { socketLog, sent };
 }
 
-/** Each socket address: connections, messages received, their size, and the shape of the largest JSON one. */
-function describeSockets(socketLog) {
+/** Each socket address: connections, messages received, their size, the shape of the largest JSON one, and what the page asked. */
+function describeSockets({ socketLog, sent }) {
     const byUrl = new Map();
     for (const s of socketLog.sockets.values()) {
-        const d = byUrl.get(s.url) ?? { url: s.url, connections: 0, messages: 0, bytes: 0, largest: null };
+        const d = byUrl.get(s.url) ?? { url: s.url, connections: 0, messages: 0, bytes: 0, largest: null, asked: [] };
         d.connections++;
         d.messages += s.messages;
         d.bytes += s.bytes;
@@ -117,6 +132,7 @@ function describeSockets(socketLog) {
         const largest = socketLog.entries.filter((e) => e.socket === d.url && e.kind === 'json')
             .reduce((max, e) => (!max || e.body.length > max.body.length ? e : max), null);
         if (largest) d.largest = { bytes: Buffer.byteLength(largest.body), shape: shapeOf(JSON.parse(largest.body)) };
+        d.asked = [...(sent.get(d.url) ?? new Map())].map(([action, { count, example }]) => ({ action, count, example }));
     }
     return [...byUrl.values()].sort((a, b) => b.bytes - a.bytes);
 }
@@ -125,7 +141,8 @@ function describeSockets(socketLog) {
 async function discover(browser) {
     const page = await browser.newPage();
     await page.setUserAgent((await browser.userAgent()).replace('HeadlessChrome', 'Chrome')); // as proxy.js
-    const socketLog = await watchSockets(page);
+    if (config.PAGE_VIEWPORT) await page.setViewport(config.PAGE_VIEWPORT); // as proxy.js: the desktop layout
+    const sockets = await watchSockets(page);
     const cookies = savedCookies();
     if (cookies.length) {
         await browser.defaultBrowserContext().setCookie(...cookies);
@@ -202,7 +219,7 @@ async function discover(browser) {
         page: { status: response?.status() ?? null, title, challenge },
         candidates: described.filter((a) => a.json).map(strip),
         otherLarge: described.filter((a) => !a.json).map(strip),
-        sockets: describeSockets(socketLog),
+        sockets: describeSockets(sockets),
         embedded,
     };
 }
@@ -246,6 +263,7 @@ function report({ candidates, otherLarge, sockets, embedded }) {
         for (const s of sockets) {
             say(`  ${s.url}   ${s.connections > 1 ? `${s.connections} connections, ` : ''}${s.messages} messages, ${kb(s.bytes)}`);
             if (s.largest) say(`${indent}largest message ${kb(s.largest.bytes)}: ${s.largest.shape}`);
+            for (const a of s.asked) say(`${indent}the page sent ${a.action}${a.count > 1 ? ` (${a.count} times)` : ''}: ${a.example}`);
         }
     }
     if (Math.max(embedded.nextData, embedded.flight) > MIN_BYTES) {
